@@ -67,6 +67,13 @@ final class ShutterPlusPlusTests: XCTestCase {
         XCTAssertEqual(info.pushListControlPath, "/upnp/control/XPushList")
     }
 
+    func testGenericUPnPNamesIgnored() {
+        XCTAssertTrue(SonyXMLParser.isGenericName("SonyMediaServer"))
+        XCTAssertTrue(SonyXMLParser.isGenericName("SonyImagingDevice"))
+        XCTAssertTrue(SonyXMLParser.isGenericName("Sony Imaging Device"))
+        XCTAssertFalse(SonyXMLParser.isGenericName("ILCE-6600"))
+    }
+
     func testParseBrowseDoubleEncodedXML() throws {
         let inner = """
         &lt;DIDL-Lite xmlns=&quot;urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/&quot; xmlns:dc=&quot;http://purl.org/dc/elements/1.1/&quot;&gt;

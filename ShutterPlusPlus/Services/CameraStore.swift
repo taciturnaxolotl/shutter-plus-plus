@@ -45,7 +45,10 @@ final class CameraStore: ObservableObject {
     func markConnected(ssid: String, friendlyName: String? = nil) {
         guard let idx = savedCameras.firstIndex(where: { $0.ssid == ssid }) else { return }
         savedCameras[idx].lastConnected = Date()
-        if let friendlyName, !SonyXMLParser.isGenericName(friendlyName) {
+        // Only adopt the UPnP name if we don't already have a real camera name.
+        if SonyXMLParser.isGenericName(savedCameras[idx].name),
+           let friendlyName,
+           !SonyXMLParser.isGenericName(friendlyName) {
             savedCameras[idx].name = friendlyName
         }
         persistCameras()

@@ -33,13 +33,14 @@ enum SonyXMLParser {
     }
 
     static func isGenericName(_ name: String) -> Bool {
-        let normalized = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return normalized.isEmpty
-            || normalized.contains("mediaserver")
-            || normalized.contains("media server")
-            || normalized.contains("imaging device")
-            || normalized == "sony camera"
-            || normalized == "dms"
+        let collapsed = name
+            .lowercased()
+            .filter { $0.isLetter || $0.isNumber }
+        return collapsed.isEmpty
+            || collapsed.contains("mediaserver")
+            || collapsed.contains("imagingdevice")
+            || collapsed == "sonycamera"
+            || collapsed == "dms"
     }
 
     private static func normalizeControlPath(_ path: String) -> String {

@@ -45,7 +45,7 @@ final class CameraStore: ObservableObject {
     func markConnected(ssid: String, friendlyName: String? = nil) {
         guard let idx = savedCameras.firstIndex(where: { $0.ssid == ssid }) else { return }
         savedCameras[idx].lastConnected = Date()
-        if let friendlyName, !friendlyName.isEmpty {
+        if let friendlyName, !SonyXMLParser.isGenericName(friendlyName) {
             savedCameras[idx].name = friendlyName
         }
         persistCameras()
@@ -76,8 +76,20 @@ final class CameraStore: ObservableObject {
 
     private func load() {
         if let data = UserDefaults.standard.data(forKey: Self.camerasKey),
-           let decoded = try? JSONDecoder().decode([SavedCamera].self, from: data) {
+           var decoded = try? JSONDecoder().decode([SavedCamera].self, from: data) {
+            // Heal any saved cameras previously overwritten with generic UPnP names like "SonyMediaServer".
+            var healed = false
+            for idx in decoded.indices where SonyXMLParser.isGenericName(decoded[idx].name) {
+                if let colon = decoded[idx].ssid.firstIndex(of: ":") {
+                    let model = String(decoded[idx].ssid[decoded[idx].ssid.index(after: colon)...])
+                    if !model.isEmpty {
+                        decoded[idx].name = model
+                        healed = true
+                    }
+                }
+            }
             savedCameras = decoded
+            if healed { persistCameras() }
         }
         if let keys = UserDefaults.standard.stringArray(forKey: Self.importedKey) {
             importedKeys = Set(keys)

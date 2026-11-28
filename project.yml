@@ -2,7 +2,7 @@ name: ShutterPlusPlus
 options:
   bundleIdPrefix: sh.dunkirk
   deploymentTarget:
-    iOS: "17.0"
+    iOS: "18.0"
   xcodeVersion: "16.0"
   createIntermediateGroups: true
 settings:
@@ -31,6 +31,7 @@ targets:
           UIColorName: ""
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
         NSCameraUsageDescription: "Scan the Wi-Fi QR code displayed on your Sony camera."

@@ -26,11 +26,14 @@ enum SonyCameraError: LocalizedError {
 /// Transport abstraction so PTP/IP (wireless RAW + Creators' App bodies) or USB (ImageCaptureCore)
 /// can be added later without changing the UI layer.
 protocol CameraTransport: Sendable {
-    func probe() async throws -> CameraDeviceInfo
+    func probe(timeout: TimeInterval) async throws -> CameraDeviceInfo
     func isReachable(info: CameraDeviceInfo) async -> Bool
     func startTransfer(info: CameraDeviceInfo) async
     func endTransfer(info: CameraDeviceInfo) async
-    func listPhotos(info: CameraDeviceInfo) async throws -> (mode: TransferMode, photos: [CameraPhoto])
+    func listPhotos(
+        info: CameraDeviceInfo,
+        onBatch: @escaping @Sendable (TransferMode, [CameraPhoto]) async -> Void
+    ) async throws -> (mode: TransferMode, photos: [CameraPhoto])
     func downloadData(from url: URL) async throws -> Data
 }
 
@@ -53,20 +56,21 @@ actor SonySOAPClient: CameraTransport {
         self.session = URLSession(configuration: config)
     }
 
-    func probe() async throws -> CameraDeviceInfo {
+    func probe(timeout: TimeInterval = 4) async throws -> CameraDeviceInfo {
         var hostsToTry = [preferredHost]
         for fallback in Self.candidateHosts where !hostsToTry.contains(fallback) {
             hostsToTry.append(fallback)
         }
 
-        var lastError: Error = SonyCameraError.unreachable("No response on port \(preferredPort)")
+        var lastError: Error = SonyCameraError.unreachable("No camera responded")
 
         for host in hostsToTry {
+            try Task.checkCancellation()
             guard let url = URL(string: "http://\(host):\(preferredPort)/DmsDescPush.xml") else {
                 continue
             }
             var request = URLRequest(url: url)
-            request.timeoutInterval = 4
+            request.timeoutInterval = timeout
             do {
                 let (data, response) = try await session.data(for: request)
                 if let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
@@ -132,13 +136,19 @@ actor SonySOAPClient: CameraTransport {
         )
     }
 
-    func listPhotos(info: CameraDeviceInfo) async throws -> (mode: TransferMode, photos: [CameraPhoto]) {
+    func listPhotos(
+        info: CameraDeviceInfo,
+        onBatch: @escaping @Sendable (TransferMode, [CameraPhoto]) async -> Void
+    ) async throws -> (mode: TransferMode, photos: [CameraPhoto]) {
         // First try PushRoot ("Select on This Device" on the camera).
         do {
             let pushPhotos = try await collectRecursive(
                 info: info,
                 objectID: TransferMode.push.rawValue,
-                folderName: TransferMode.push.rawValue
+                folderName: TransferMode.push.rawValue,
+                mode: .push,
+                newestFirst: true,
+                onBatch: onBatch
             )
             if !pushPhotos.isEmpty {
                 return (.push, pushPhotos)
@@ -150,7 +160,10 @@ actor SonySOAPClient: CameraTransport {
         let pullPhotos = try await collectRecursive(
             info: info,
             objectID: TransferMode.pull.rawValue,
-            folderName: TransferMode.pull.rawValue
+            folderName: TransferMode.pull.rawValue,
+            mode: .pull,
+            newestFirst: true,
+            onBatch: onBatch
         )
         return (.pull, pullPhotos)
     }
@@ -171,7 +184,10 @@ actor SonySOAPClient: CameraTransport {
     private func collectRecursive(
         info: CameraDeviceInfo,
         objectID: String,
-        folderName: String
+        folderName: String,
+        mode: TransferMode,
+        newestFirst: Bool,
+        onBatch: @escaping @Sendable (TransferMode, [CameraPhoto]) async -> Void
     ) async throws -> [CameraPhoto] {
         var collected: [CameraPhoto] = []
         var containersToVisit: [CameraContainer] = []
@@ -179,6 +195,7 @@ actor SonySOAPClient: CameraTransport {
         let pageSize = 100
 
         while true {
+            try Task.checkCancellation()
             let page = try await browse(
                 info: info,
                 objectID: objectID,
@@ -187,7 +204,11 @@ actor SonySOAPClient: CameraTransport {
                 requestedCount: pageSize
             )
             containersToVisit.append(contentsOf: page.containers)
-            collected.append(contentsOf: page.items)
+            if !page.items.isEmpty {
+                let ordered = newestFirst ? Array(page.items.reversed()) : page.items
+                collected.append(contentsOf: ordered)
+                await onBatch(mode, ordered)
+            }
 
             let nextIndex = startingIndex + page.numberReturned
             if page.numberReturned == 0 || nextIndex >= page.totalMatches {
@@ -196,11 +217,20 @@ actor SonySOAPClient: CameraTransport {
             startingIndex = nextIndex
         }
 
-        for container in containersToVisit {
+        // Visit newest date folders first so the latest shots appear immediately.
+        let orderedContainers = newestFirst
+            ? containersToVisit.sorted { $0.title > $1.title }
+            : containersToVisit
+
+        for container in orderedContainers {
+            try Task.checkCancellation()
             let childPhotos = try await collectRecursive(
                 info: info,
                 objectID: container.id,
-                folderName: container.title
+                folderName: container.title,
+                mode: mode,
+                newestFirst: newestFirst,
+                onBatch: onBatch
             )
             collected.append(contentsOf: childPhotos)
         }

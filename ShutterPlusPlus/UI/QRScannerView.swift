@@ -3,6 +3,7 @@ import SwiftUI
 
 struct QRScannerSheet: View {
     let onScan: (String) -> Void
+    let onManualEntry: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var cameraDenied = false
 
@@ -11,11 +12,17 @@ struct QRScannerSheet: View {
             Color.black.ignoresSafeArea()
 
             if cameraDenied {
-                ContentUnavailableView(
-                    "Camera Access Needed",
-                    systemImage: "camera.fill",
-                    description: Text("Enable Camera access in Settings to scan your Sony QR code, or enter the Wi-Fi credentials manually.")
-                )
+                ContentUnavailableView {
+                    Label("Camera Access Needed", systemImage: "camera.fill")
+                } description: {
+                    Text("Enable Camera access in Settings to scan your camera's QR code.")
+                } actions: {
+                    Button("Enter Wi-Fi Manually") {
+                        dismiss()
+                        onManualEntry()
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
             } else {
                 QRScannerRepresentable(
                     onCodeFound: { code in
@@ -51,13 +58,24 @@ struct QRScannerSheet: View {
 
                     Spacer()
 
-                    Text("Point at the QR code on your camera screen")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .padding(.bottom, 36)
+                    VStack(spacing: 12) {
+                        Text("Scan the QR code on your camera")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .background(.ultraThinMaterial, in: Capsule())
+
+                        Button {
+                            dismiss()
+                            onManualEntry()
+                        } label: {
+                            Text("Enter Wi-Fi Manually")
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(.white.opacity(0.85))
+                        }
+                    }
+                    .padding(.bottom, 32)
                 }
             }
         }

@@ -9,9 +9,18 @@ enum SonyXMLParser {
         parser.delegate = delegate
         parser.parse()
 
+        let resolvedName: String
+        if !delegate.friendlyName.isEmpty && !isGenericName(delegate.friendlyName) {
+            resolvedName = delegate.friendlyName
+        } else if !delegate.modelName.isEmpty && !isGenericName(delegate.modelName) {
+            resolvedName = delegate.modelName
+        } else {
+            resolvedName = "Sony Camera"
+        }
+
         return CameraDeviceInfo(
-            friendlyName: delegate.friendlyName.isEmpty ? "Sony Camera" : delegate.friendlyName,
-            modelName: delegate.modelName.isEmpty ? "ILCE" : delegate.modelName,
+            friendlyName: resolvedName,
+            modelName: delegate.modelName.isEmpty ? resolvedName : delegate.modelName,
             host: host,
             port: port,
             contentDirectoryControlPath: normalizeControlPath(
@@ -21,6 +30,16 @@ enum SonyXMLParser {
                 delegate.pushListControlURL ?? "/upnp/control/XPushList"
             )
         )
+    }
+
+    static func isGenericName(_ name: String) -> Bool {
+        let normalized = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return normalized.isEmpty
+            || normalized.contains("mediaserver")
+            || normalized.contains("media server")
+            || normalized.contains("imaging device")
+            || normalized == "sony camera"
+            || normalized == "dms"
     }
 
     private static func normalizeControlPath(_ path: String) -> String {

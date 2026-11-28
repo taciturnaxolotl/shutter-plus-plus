@@ -21,7 +21,7 @@ struct ContentView: View {
                 case .connected(let info, let mode):
                     CameraGalleryView(vm: vm, info: info, mode: mode)
                 default:
-                    connectHomeList
+                    homeView
                 }
             }
             .toolbar {
@@ -57,69 +57,76 @@ struct ContentView: View {
                 }
             }
             .sheet(isPresented: $showScanner) {
-                QRScannerSheet { payload in
-                    Task { await vm.connectFromQR(payload) }
-                }
+                QRScannerSheet(
+                    onScan: { payload in
+                        vm.connectFromQR(payload)
+                    },
+                    onManualEntry: {
+                        showManualAdd = true
+                    }
+                )
             }
             .sheet(isPresented: $showManualAdd) {
                 ManualConnectSheet { camera in
                     store.upsertCamera(camera)
-                    Task { await vm.connect(to: camera) }
+                    vm.connect(to: camera)
                 }
             }
             .sheet(isPresented: $showSettings) {
                 SettingsSheet(store: store)
             }
+            .task {
+                await vm.autoDetectIfIdle()
+            }
             .onChange(of: scenePhase) { _, newPhase in
                 if newPhase == .active {
-                    Task { await vm.verifyConnectionOnForeground() }
+                    Task { await vm.handleSceneActive() }
                 }
             }
         }
     }
 
-    private var connectHomeList: some View {
+    @ViewBuilder
+    private var homeView: some View {
+        if store.savedCameras.isEmpty && !vm.state.isBusy && vm.statusBanner == nil && !isErrorState {
+            firstRunView
+        } else {
+            camerasListView
+        }
+    }
+
+    private var isErrorState: Bool {
+        if case .error = vm.state { return true }
+        return false
+    }
+
+    private var firstRunView: some View {
+        ContentUnavailableView {
+            Label("Add a Camera", systemImage: "camera.viewfinder")
+        } description: {
+            Text("Open Send to Smartphone on your Sony camera and scan the QR code.")
+        } actions: {
+            Button {
+                showScanner = true
+            } label: {
+                Label("Scan QR Code", systemImage: "qrcode.viewfinder")
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+        }
+        .navigationTitle("shutter++")
+        .navigationBarTitleDisplayMode(.large)
+    }
+
+    private var camerasListView: some View {
         List {
             statusSection
-
-            Section {
-                Button {
-                    showScanner = true
-                } label: {
-                    Label {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Scan Camera QR")
-                                .font(.body.weight(.semibold))
-                            Text("Join Wi-Fi automatically and save camera")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    } icon: {
-                        Image(systemName: "qrcode.viewfinder")
-                            .foregroundStyle(.orange)
-                    }
-                }
-
-                Button {
-                    Task { await vm.connectDirectly() }
-                } label: {
-                    Label("Already on Camera Wi-Fi", systemImage: "wifi")
-                }
-
-                Button {
-                    showManualAdd = true
-                } label: {
-                    Label("Enter Wi-Fi Manually", systemImage: "keyboard")
-                }
-            } header: {
-                Text("Connect")
-            }
 
             if !store.savedCameras.isEmpty {
                 Section {
                     ForEach(store.savedCameras) { camera in
                         Button {
-                            Task { await vm.connect(to: camera) }
+                            vm.connect(to: camera)
                         } label: {
                             HStack(spacing: 12) {
                                 Image(systemName: "camera.fill")
@@ -130,19 +137,25 @@ struct ContentView: View {
                                     Text(camera.name)
                                         .font(.body.weight(.medium))
                                         .foregroundStyle(.primary)
-                                    Text(camera.ssid)
-                                        .font(.caption.monospaced())
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
+                                    if let last = camera.lastConnected {
+                                        Text("Connected \(last.formatted(.relative(presentation: .named)))")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
                                 }
 
                                 Spacer()
 
-                                Image(systemName: "chevron.right")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.tertiary)
+                                if vm.connectingCameraID == camera.id && vm.state.isBusy {
+                                    ProgressView()
+                                } else {
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.tertiary)
+                                }
                             }
                         }
+                        .disabled(vm.state.isBusy)
                     }
                     .onDelete { offsets in
                         for index in offsets {
@@ -150,25 +163,25 @@ struct ContentView: View {
                         }
                     }
                 } header: {
-                    Text("Saved Cameras")
+                    Text("Cameras")
+                } footer: {
+                    Text("Open Send to Smartphone on your camera, then tap to connect.")
                 }
             }
 
             Section {
-                Label("Open Network → Send to Smartphone on your camera.", systemImage: "1.circle")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                Label("Choose Select on This Device to auto-pull, or Select on Smartphone to browse.", systemImage: "2.circle")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                Label("Scan the QR code once — reconnect in one tap next time.", systemImage: "3.circle")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            } header: {
-                Text("How to Transfer")
+                Button {
+                    showScanner = true
+                } label: {
+                    Label("Add Camera via QR", systemImage: "qrcode.viewfinder")
+                }
+                .disabled(vm.state.isBusy)
             }
         }
         .listStyle(.insetGrouped)
+        .refreshable {
+            await vm.autoDetectIfIdle()
+        }
         .navigationTitle("shutter++")
         .navigationBarTitleDisplayMode(.large)
     }
@@ -179,60 +192,66 @@ struct ContentView: View {
         case .idle:
             if let banner = vm.statusBanner {
                 Section {
-                    let isDisconnect = banner.localizedCaseInsensitiveContains("disconnect")
-                        || banner.localizedCaseInsensitiveContains("lost")
-                    Label(banner, systemImage: isDisconnect ? "wifi.slash" : "checkmark.circle.fill")
-                        .foregroundStyle(isDisconnect ? Color.secondary : Color.green)
-                }
-            }
-        case .joiningWiFi(let ssid):
-            Section {
-                HStack(spacing: 12) {
-                    ProgressView()
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Joining Wi-Fi…")
-                            .font(.subheadline.weight(.medium))
-                        Text(ssid)
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
+                    HStack {
+                        let isDisconnect = banner.localizedCaseInsensitiveContains("disconnect")
+                        Label(banner, systemImage: isDisconnect ? "wifi.slash" : "checkmark.circle.fill")
+                            .foregroundStyle(isDisconnect ? Color.secondary : Color.green)
+                        Spacer()
+                        Button {
+                            withAnimation { vm.statusBanner = nil }
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
             }
+        case .joiningWiFi(let name):
+            connectingSection("Connecting to \(name)…")
         case .probing:
-            Section {
-                HStack(spacing: 12) {
-                    ProgressView()
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Connecting to camera…")
-                            .font(.subheadline.weight(.medium))
-                        Text("192.168.122.1:64321")
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
+            connectingSection("Finding camera…")
         case .loadingPhotos:
-            Section {
-                HStack(spacing: 12) {
-                    ProgressView()
-                    Text("Loading photos…")
-                        .font(.subheadline.weight(.medium))
-                }
-            }
+            connectingSection("Loading photos…")
         case .error(let message):
             Section {
-                VStack(alignment: .leading, spacing: 4) {
-                    Label("Connection Failed", systemImage: "exclamationmark.triangle.fill")
-                        .font(.subheadline.weight(.semibold))
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.red)
+                        .padding(.top, 2)
                     Text(message)
-                        .font(.caption)
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
+                    Spacer()
+                    Button {
+                        withAnimation { vm.state = .idle }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .buttonStyle(.plain)
                 }
                 .padding(.vertical, 2)
             }
         case .connected:
             EmptyView()
+        }
+    }
+
+    private func connectingSection(_ label: String) -> some View {
+        Section {
+            HStack(spacing: 12) {
+                ProgressView()
+                Text(label)
+                    .font(.subheadline)
+                Spacer()
+                Button("Cancel") {
+                    vm.cancelConnect()
+                }
+                .font(.subheadline)
+            }
         }
     }
 }

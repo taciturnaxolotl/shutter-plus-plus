@@ -117,6 +117,44 @@ struct CameraPhoto: Identifiable, Equatable, Hashable {
     var estimatedBytes: Int? {
         bestResource(for: .original)?.sizeBytes
     }
+
+    var resolutionLabel: String? {
+        bestResource(for: .original)?.resolution
+    }
+
+    /// Grouping key for date sections (YYYY-MM-DD when available, otherwise folderName).
+    var dayKey: String {
+        if let dateString, dateString.count >= 10 {
+            return String(dateString.prefix(10))
+        }
+        return folderName
+    }
+
+    var displaySectionTitle: String {
+        let key = dayKey
+        if let date = Self.dayKeyFormatter.date(from: key) {
+            if Calendar.current.isDateInToday(date) { return "Today" }
+            if Calendar.current.isDateInYesterday(date) { return "Yesterday" }
+            return Self.displayDateFormatter.string(from: date)
+        }
+        if key == TransferMode.push.rawValue { return "Selected on Camera" }
+        if key == TransferMode.pull.rawValue { return "Camera Roll" }
+        return key
+    }
+
+    private static let dayKeyFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
+
+    private static let displayDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateStyle = .medium
+        f.timeStyle = .none
+        return f
+    }()
 }
 
 struct CameraContainer: Equatable {

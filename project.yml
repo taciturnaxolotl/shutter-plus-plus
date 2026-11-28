@@ -1,0 +1,61 @@
+name: ShutterPlusPlus
+options:
+  bundleIdPrefix: sh.dunkirk
+  deploymentTarget:
+    iOS: "17.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    DEVELOPMENT_TEAM: M67B42LX8D
+    SWIFT_VERSION: "5.9"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  ShutterPlusPlus:
+    type: application
+    platform: iOS
+    sources:
+      - path: ShutterPlusPlus
+    entitlements:
+      path: ShutterPlusPlus/ShutterPlusPlus.entitlements
+      properties:
+        com.apple.developer.networking.HotspotConfiguration: true
+    info:
+      path: ShutterPlusPlus/Info.plist
+      properties:
+        CFBundleDisplayName: "shutter++"
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        UILaunchScreen:
+          UIColorName: ""
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        NSCameraUsageDescription: "Scan the Wi-Fi QR code displayed on your Sony camera."
+        NSLocalNetworkUsageDescription: "Connect to your Sony camera over local Wi-Fi to browse and transfer photos."
+        NSPhotoLibraryAddUsageDescription: "Save transferred photos from your camera to your Photo Library."
+        NSPhotoLibraryUsageDescription: "Save transferred photos and organize them into a camera album."
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+          NSAllowsArbitraryLoads: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: sh.dunkirk.shutter-plus-plus
+        PRODUCT_NAME: ShutterPlusPlus
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        GENERATE_INFOPLIST_FILE: false
+        INFOPLIST_FILE: ShutterPlusPlus/Info.plist
+        CODE_SIGN_STYLE: Automatic
+  ShutterPlusPlusTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: ShutterPlusPlusTests
+    dependencies:
+      - target: ShutterPlusPlus
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: sh.dunkirk.shutter-plus-plus.tests
+        GENERATE_INFOPLIST_FILE: true

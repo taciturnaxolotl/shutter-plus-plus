@@ -23,7 +23,12 @@ actor WiFiManager {
     func join(ssid: String, password: String, attemptID: UUID) async throws {
         ownerBySSID[ssid] = attemptID
 
-        let config = NEHotspotConfiguration(ssid: ssid, passphrase: password, isWEP: false)
+        let config: NEHotspotConfiguration
+        if password.isEmpty {
+            config = NEHotspotConfiguration(ssid: ssid)
+        } else {
+            config = NEHotspotConfiguration(ssid: ssid, passphrase: password, isWEP: false)
+        }
         config.joinOnce = false
 
         let applyResult: Result<Void, Error> = await withCheckedContinuation { continuation in

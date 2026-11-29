@@ -40,16 +40,17 @@ actor LumixClient: CameraTransport {
     }
 
     func probe(timeout: TimeInterval = 4) async throws -> CameraDeviceInfo {
-        // Request access via cam.cgi; if the camera shows an on-screen accept prompt (`ok_under_research`),
-        // poll briefly so the user can tap Accept.
-        let maxAttempts = timeout <= 1.5 ? 1 : 6
+        // Request access via cam.cgi; if the camera responds with `ok_under_research`,
+        // keep polling so the user has time to tap Accept on the camera screen (even during auto-detect).
+        let maxAttempts = 10
         var lastModel = "Lumix Camera"
 
         for attempt in 0..<maxAttempts {
             try Task.checkCancellation()
+            let requestTimeout = attempt == 0 ? timeout : 3.0
             let text = try await camCGI(
                 query: "mode=accctrl&type=req_acc&value=\(clientUUID)&value2=shutter++",
-                timeout: timeout
+                timeout: requestTimeout
             )
             let parsed = Self.parseAccessReply(text)
             if let model = parsed.modelName, !model.isEmpty {

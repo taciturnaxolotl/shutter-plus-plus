@@ -117,6 +117,11 @@ struct ContentView: View {
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
+
+            Button("Add Camera Manually") {
+                activeSheet = .manual
+            }
+            .buttonStyle(.bordered)
         }
         .navigationTitle("shutter++")
         .navigationBarTitleDisplayMode(.large)
@@ -167,7 +172,7 @@ struct ContentView: View {
                 } header: {
                     Text("Cameras")
                 } footer: {
-                    Text("Open Send to Smartphone on your camera, then tap to connect.")
+                    Text("Turn on Wi-Fi transfer on your camera, then tap to connect.")
                 }
             }
 
@@ -176,6 +181,13 @@ struct ContentView: View {
                     activeSheet = .scanner
                 } label: {
                     Label("Add Camera via QR", systemImage: "qrcode.viewfinder")
+                }
+                .disabled(vm.isBusyConnecting)
+
+                Button {
+                    activeSheet = .manual
+                } label: {
+                    Label("Add Camera by Wi-Fi Name", systemImage: "wifi")
                 }
                 .disabled(vm.isBusyConnecting)
             }

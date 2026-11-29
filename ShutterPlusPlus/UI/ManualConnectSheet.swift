@@ -20,7 +20,6 @@ struct ManualConnectSheet: View {
 
     private var canConnect: Bool {
         !ssid.trimmingCharacters(in: .whitespaces).isEmpty
-            && !password.isEmpty
             && !host.trimmingCharacters(in: .whitespaces).isEmpty
             && parsedPort != nil
     }
@@ -42,13 +41,17 @@ struct ManualConnectSheet: View {
                     TextField("Name (optional)", text: $name)
                 }
 
-                Section("Camera Wi-Fi") {
-                    TextField("SSID (e.g. DIRECT-…)", text: $ssid)
+                Section {
+                    TextField(vendor == .sony ? "SSID (e.g. DIRECT-…)" : "SSID (e.g. G7-…)", text: $ssid)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    SecureField("Password", text: $password)
+                    SecureField("Password (optional)", text: $password)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                } header: {
+                    Text("Camera Wi-Fi")
+                } footer: {
+                    Text("Leave password blank for open camera networks (like Lumix G7).")
                 }
 
                 Section("Endpoint") {

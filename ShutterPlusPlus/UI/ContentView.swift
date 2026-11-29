@@ -5,9 +5,15 @@ struct ContentView: View {
     @StateObject private var vm: CameraSessionViewModel
     @Environment(\.scenePhase) private var scenePhase
 
-    @State private var showScanner = false
-    @State private var showManualAdd = false
-    @State private var showSettings = false
+    private enum ActiveSheet: Identifiable {
+        case scanner
+        case manual
+        case settings
+
+        var id: Int { hashValue }
+    }
+
+    @State private var activeSheet: ActiveSheet?
 
     init(store: CameraStore) {
         self.store = store
@@ -17,30 +23,33 @@ struct ContentView: View {
     var body: some View {
         NavigationStack {
             Group {
-                switch vm.state {
-                case .connected(let info, let mode):
-                    CameraGalleryView(vm: vm, info: info, mode: mode)
-                default:
+                if let session = vm.activeSession {
+                    CameraGalleryView(vm: vm, session: session)
+                } else {
                     homeView
                 }
             }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    if case .connected = vm.state {
+                    if let session = vm.activeSession {
                         Menu {
                             Button {
-                                Task { await vm.refreshPhotos() }
+                                vm.refreshPhotos()
                             } label: {
                                 Label("Refresh", systemImage: "arrow.clockwise")
                             }
+                            .disabled(vm.isTransferring || session.isListing)
+
                             Button {
-                                showSettings = true
+                                activeSheet = .settings
                             } label: {
                                 Label("Settings", systemImage: "gear")
                             }
+
                             Divider()
+
                             Button(role: .destructive) {
-                                Task { await vm.disconnect() }
+                                vm.disconnect()
                             } label: {
                                 Label("Disconnect", systemImage: "wifi.slash")
                             }
@@ -49,34 +58,34 @@ struct ContentView: View {
                         }
                     } else {
                         Button {
-                            showSettings = true
+                            activeSheet = .settings
                         } label: {
                             Image(systemName: "gearshape")
                         }
                     }
                 }
             }
-            .sheet(isPresented: $showScanner) {
-                QRScannerSheet(
-                    onScan: { payload in
-                        vm.connectFromQR(payload)
-                    },
-                    onManualEntry: {
-                        showManualAdd = true
+            .sheet(item: $activeSheet) { sheet in
+                switch sheet {
+                case .scanner:
+                    QRScannerSheet(
+                        onScan: { parsed in
+                            vm.connect(parsedQR: parsed)
+                        },
+                        onManualEntry: {
+                            activeSheet = .manual
+                        }
+                    )
+                case .manual:
+                    ManualConnectSheet { camera in
+                        vm.addAndConnect(camera)
                     }
-                )
-            }
-            .sheet(isPresented: $showManualAdd) {
-                ManualConnectSheet { camera in
-                    store.upsertCamera(camera)
-                    vm.connect(to: camera)
+                case .settings:
+                    SettingsSheet(store: store)
                 }
             }
-            .sheet(isPresented: $showSettings) {
-                SettingsSheet(store: store)
-            }
             .task {
-                await vm.autoDetectIfIdle()
+                vm.autoDetectIfIdle()
             }
             .onChange(of: scenePhase) { _, newPhase in
                 if newPhase == .active {
@@ -88,26 +97,21 @@ struct ContentView: View {
 
     @ViewBuilder
     private var homeView: some View {
-        if store.savedCameras.isEmpty && !vm.state.isBusy && vm.statusBanner == nil && !isErrorState {
+        if store.savedCameras.isEmpty && !vm.isBusyConnecting && vm.banner == nil {
             firstRunView
         } else {
             camerasListView
         }
     }
 
-    private var isErrorState: Bool {
-        if case .error = vm.state { return true }
-        return false
-    }
-
     private var firstRunView: some View {
         ContentUnavailableView {
             Label("Add a Camera", systemImage: "camera.viewfinder")
         } description: {
-            Text("Open Send to Smartphone on your Sony camera and scan the QR code.")
+            Text("Open Send to Smartphone on your camera and scan the QR code.")
         } actions: {
             Button {
-                showScanner = true
+                activeSheet = .scanner
             } label: {
                 Label("Scan QR Code", systemImage: "qrcode.viewfinder")
             }
@@ -146,7 +150,7 @@ struct ContentView: View {
 
                                 Spacer()
 
-                                if vm.connectingCameraID == camera.id && vm.state.isBusy {
+                                if vm.connectingCameraID == camera.id && vm.isBusyConnecting {
                                     ProgressView()
                                 } else {
                                     Image(systemName: "chevron.right")
@@ -155,12 +159,10 @@ struct ContentView: View {
                                 }
                             }
                         }
-                        .disabled(vm.state.isBusy)
+                        .disabled(vm.isBusyConnecting)
                     }
                     .onDelete { offsets in
-                        for index in offsets {
-                            store.removeCamera(store.savedCameras[index])
-                        }
+                        store.removeCameras(at: offsets)
                     }
                 } header: {
                     Text("Cameras")
@@ -171,16 +173,16 @@ struct ContentView: View {
 
             Section {
                 Button {
-                    showScanner = true
+                    activeSheet = .scanner
                 } label: {
                     Label("Add Camera via QR", systemImage: "qrcode.viewfinder")
                 }
-                .disabled(vm.state.isBusy)
+                .disabled(vm.isBusyConnecting)
             }
         }
         .listStyle(.insetGrouped)
         .refreshable {
-            await vm.autoDetectIfIdle()
+            vm.autoDetectIfIdle()
         }
         .navigationTitle("shutter++")
         .navigationBarTitleDisplayMode(.large)
@@ -188,55 +190,21 @@ struct ContentView: View {
 
     @ViewBuilder
     private var statusSection: some View {
-        switch vm.state {
+        switch vm.phase {
         case .idle:
-            if let banner = vm.statusBanner {
+            if let banner = vm.banner {
                 Section {
-                    HStack {
-                        let isDisconnect = banner.localizedCaseInsensitiveContains("disconnect")
-                        Label(banner, systemImage: isDisconnect ? "wifi.slash" : "checkmark.circle.fill")
-                            .foregroundStyle(isDisconnect ? Color.secondary : Color.green)
-                        Spacer()
-                        Button {
-                            withAnimation { vm.statusBanner = nil }
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.tertiary)
-                        }
-                        .buttonStyle(.plain)
+                    StatusBannerView(banner: banner) {
+                        withAnimation { vm.banner = nil }
                     }
                 }
             }
-        case .joiningWiFi(let name):
+        case .joiningWiFi(_, let name):
             connectingSection("Connecting to \(name)…")
         case .probing:
             connectingSection("Finding camera…")
-        case .loadingPhotos:
+        case .loadingInitial:
             connectingSection("Loading photos…")
-        case .error(let message):
-            Section {
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.red)
-                        .padding(.top, 2)
-                    Text(message)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button {
-                        withAnimation { vm.state = .idle }
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.tertiary)
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.vertical, 2)
-            }
-        case .connected:
-            EmptyView()
         }
     }
 

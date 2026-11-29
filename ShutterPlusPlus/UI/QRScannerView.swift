@@ -2,40 +2,66 @@ import AVFoundation
 import SwiftUI
 
 struct QRScannerSheet: View {
-    let onScan: (String) -> Void
+    let onScan: (ParsedCameraQR) -> Void
     let onManualEntry: () -> Void
     @Environment(\.dismiss) private var dismiss
-    @State private var cameraDenied = false
+    @Environment(\.openURL) private var openURL
+
+    @State private var scannerState: ScannerState = .running
+
+    enum ScannerState {
+        case running
+        case denied
+        case unavailable
+    }
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            if cameraDenied {
+            switch scannerState {
+            case .denied:
                 ContentUnavailableView {
                     Label("Camera Access Needed", systemImage: "camera.fill")
                 } description: {
                     Text("Enable Camera access in Settings to scan your camera's QR code.")
                 } actions: {
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        Button("Open Settings") {
+                            openURL(url)
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
                     Button("Enter Wi-Fi Manually") {
-                        dismiss()
+                        onManualEntry()
+                    }
+                    .buttonStyle(.bordered)
+                }
+
+            case .unavailable:
+                ContentUnavailableView {
+                    Label("Camera Unavailable", systemImage: "video.slash")
+                } description: {
+                    Text("This device doesn't have an available camera for QR scanning.")
+                } actions: {
+                    Button("Enter Wi-Fi Manually") {
                         onManualEntry()
                     }
                     .buttonStyle(.borderedProminent)
                 }
-            } else {
+
+            case .running:
                 QRScannerRepresentable(
-                    onCodeFound: { code in
-                        onScan(code)
+                    onValidQR: { parsed in
+                        onScan(parsed)
                         dismiss()
                     },
-                    onPermissionDenied: {
-                        cameraDenied = true
+                    onStateChange: { newState in
+                        scannerState = newState
                     }
                 )
                 .ignoresSafeArea()
 
-                // Viewfinder reticle
                 VStack {
                     HStack {
                         Spacer()
@@ -67,7 +93,6 @@ struct QRScannerSheet: View {
                             .background(.ultraThinMaterial, in: Capsule())
 
                         Button {
-                            dismiss()
                             onManualEntry()
                         } label: {
                             Text("Enter Wi-Fi Manually")
@@ -83,13 +108,13 @@ struct QRScannerSheet: View {
 }
 
 private struct QRScannerRepresentable: UIViewControllerRepresentable {
-    let onCodeFound: (String) -> Void
-    let onPermissionDenied: () -> Void
+    let onValidQR: (ParsedCameraQR) -> Void
+    let onStateChange: (QRScannerSheet.ScannerState) -> Void
 
     func makeUIViewController(context: Context) -> QRScannerViewController {
         let vc = QRScannerViewController()
-        vc.onCodeFound = onCodeFound
-        vc.onPermissionDenied = onPermissionDenied
+        vc.onValidQR = onValidQR
+        vc.onStateChange = onStateChange
         return vc
     }
 
@@ -97,64 +122,18 @@ private struct QRScannerRepresentable: UIViewControllerRepresentable {
 }
 
 private final class QRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
-    var onCodeFound: ((String) -> Void)?
-    var onPermissionDenied: (() -> Void)?
+    var onValidQR: ((ParsedCameraQR) -> Void)?
+    var onStateChange: ((QRScannerSheet.ScannerState) -> Void)?
 
     private let session = AVCaptureSession()
+    private let sessionQueue = DispatchQueue(label: "sh.dunkirk.shutterpp.qr-session")
     private var previewLayer: AVCaptureVideoPreviewLayer?
+    private var isConfigured = false
     private var didEmit = false
 
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
-
-        switch AVCaptureDevice.authorizationStatus(for: .video) {
-        case .authorized:
-            configureSession()
-        case .notDetermined:
-            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
-                DispatchQueue.main.async {
-                    if granted {
-                        self?.configureSession()
-                    } else {
-                        self?.onPermissionDenied?()
-                    }
-                }
-            }
-        default:
-            onPermissionDenied?()
-        }
-    }
-
-    override func viewDidLayoutSubviews() {
-        super.viewDidLayoutSubviews()
-        previewLayer?.frame = view.bounds
-    }
-
-    override func viewWillDisappear(_ animated: Bool) {
-        super.viewWillDisappear(animated)
-        if session.isRunning {
-            DispatchQueue.global(qos: .userInitiated).async { [session] in
-                session.stopRunning()
-            }
-        }
-    }
-
-    private func configureSession() {
-        guard let device = AVCaptureDevice.default(for: .video),
-              let input = try? AVCaptureDeviceInput(device: device),
-              session.canAddInput(input) else {
-            onPermissionDenied?()
-            return
-        }
-
-        session.addInput(input)
-
-        let output = AVCaptureMetadataOutput()
-        guard session.canAddOutput(output) else { return }
-        session.addOutput(output)
-        output.setMetadataObjectsDelegate(self, queue: .main)
-        output.metadataObjectTypes = [.qr]
 
         let preview = AVCaptureVideoPreviewLayer(session: session)
         preview.videoGravity = .resizeAspectFill
@@ -162,8 +141,100 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
         view.layer.addSublayer(preview)
         self.previewLayer = preview
 
-        DispatchQueue.global(qos: .userInitiated).async { [session] in
-            session.startRunning()
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            configureAndStart()
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+                DispatchQueue.main.async {
+                    if granted {
+                        self?.configureAndStart()
+                    } else {
+                        self?.onStateChange?(.denied)
+                    }
+                }
+            }
+        default:
+            onStateChange?(.denied)
+        }
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        sessionQueue.async { [weak self] in
+            guard let self, self.isConfigured, !self.session.isRunning else { return }
+            self.session.startRunning()
+        }
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        sessionQueue.async { [weak self] in
+            guard let self, self.session.isRunning else { return }
+            self.session.stopRunning()
+        }
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        previewLayer?.frame = view.bounds
+        updatePreviewRotation()
+    }
+
+    deinit {
+        let session = self.session
+        sessionQueue.async {
+            if session.isRunning {
+                session.stopRunning()
+            }
+        }
+    }
+
+    private func configureAndStart() {
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            guard let device = AVCaptureDevice.default(for: .video),
+                  let input = try? AVCaptureDeviceInput(device: device) else {
+                DispatchQueue.main.async { self.onStateChange?(.unavailable) }
+                return
+            }
+
+            self.session.beginConfiguration()
+            guard self.session.canAddInput(input) else {
+                self.session.commitConfiguration()
+                DispatchQueue.main.async { self.onStateChange?(.unavailable) }
+                return
+            }
+            self.session.addInput(input)
+
+            let output = AVCaptureMetadataOutput()
+            guard self.session.canAddOutput(output) else {
+                self.session.commitConfiguration()
+                DispatchQueue.main.async { self.onStateChange?(.unavailable) }
+                return
+            }
+            self.session.addOutput(output)
+            output.setMetadataObjectsDelegate(self, queue: .main)
+            output.metadataObjectTypes = [.qr]
+            self.session.commitConfiguration()
+
+            self.isConfigured = true
+            self.session.startRunning()
+            DispatchQueue.main.async { self.updatePreviewRotation() }
+        }
+    }
+
+    private func updatePreviewRotation() {
+        guard let connection = previewLayer?.connection else { return }
+        let angle: CGFloat
+        switch view.window?.windowScene?.interfaceOrientation {
+        case .landscapeLeft: angle = 180
+        case .landscapeRight: angle = 0
+        case .portraitUpsideDown: angle = 270
+        default: angle = 90
+        }
+        if connection.isVideoRotationAngleSupported(angle) {
+            connection.videoRotationAngle = angle
         }
     }
 
@@ -172,13 +243,20 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
         didOutput metadataObjects: [AVMetadataObject],
         from connection: AVCaptureConnection
     ) {
-        guard !didEmit,
-              let obj = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
-              let value = obj.stringValue else { return }
-
-        didEmit = true
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        session.stopRunning()
-        onCodeFound?(value)
+        guard !didEmit else { return }
+        for obj in metadataObjects {
+            guard let readable = obj as? AVMetadataMachineReadableCodeObject,
+                  let value = readable.stringValue,
+                  let parsed = CameraQRParser.parse(value) else {
+                continue
+            }
+            didEmit = true
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            sessionQueue.async { [weak self] in
+                self?.session.stopRunning()
+            }
+            onValidQR?(parsed)
+            return
+        }
     }
 }

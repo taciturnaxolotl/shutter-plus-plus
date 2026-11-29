@@ -28,13 +28,11 @@
 		<true/>
 	</dict>
 	<key>NSCameraUsageDescription</key>
-	<string>Scan the Wi-Fi QR code displayed on your Sony camera.</string>
+	<string>Scan the Wi-Fi QR code displayed on your camera.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Connect to your Sony camera over local Wi-Fi to browse and transfer photos.</string>
+	<string>Connect to your camera over local Wi-Fi to browse and transfer photos.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>Save transferred photos from your camera to your Photo Library.</string>
-	<key>NSPhotoLibraryUsageDescription</key>
-	<string>Save transferred photos and organize them into a camera album.</string>
 	<key>UILaunchScreen</key>
 	<dict>
 		<key>UIColorName</key>

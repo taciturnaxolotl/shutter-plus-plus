@@ -8,7 +8,15 @@ final class ShutterPlusPlusTests: XCTestCase {
         XCTAssertEqual(parsed?.ssid, "DIRECT-pOE1:ILCE-6600")
         XCTAssertEqual(parsed?.password, "AbCd1234")
         XCTAssertEqual(parsed?.modelHint, "ILCE-6600")
+        XCTAssertEqual(parsed?.vendor, .sony)
         XCTAssertNil(parsed?.hostHint)
+    }
+
+    func testParseSonyW01CompactQRWithIPInC() {
+        let payload = "W01:S:pOE1;P:AbCd1234;C:192.168.122.1;M:direct;"
+        let parsed = CameraQRParser.parse(payload)
+        XCTAssertEqual(parsed?.ssid, "DIRECT-pOE1")
+        XCTAssertEqual(parsed?.hostHint, "192.168.122.1")
     }
 
     func testParseSonyW01QRWithFullSSID() {
@@ -20,68 +28,61 @@ final class ShutterPlusPlusTests: XCTestCase {
         XCTAssertNil(parsed?.hostHint)
     }
 
-    func testParseSonyW01QRWithIP() {
-        let payload = "W01:S:DIRECT-fE48:ILCE-6600;P:3f2a91c0;C:192.168.122.1;M:direct;"
-        let parsed = CameraQRParser.parse(payload)
-        XCTAssertEqual(parsed?.ssid, "DIRECT-fE48:ILCE-6600")
-        XCTAssertEqual(parsed?.password, "3f2a91c0")
-        XCTAssertEqual(parsed?.modelHint, "ILCE-6600")
-        XCTAssertEqual(parsed?.hostHint, "192.168.122.1")
-    }
-
-    func testParseStandardWiFiQR() {
-        let payload = "WIFI:T:WPA;S:DIRECT-xyZ9:ILCE-6400;P:pass\\;word;;"
+    func testParseStandardWiFiQRWithEscapes() {
+        let payload = "WIFI:T:WPA;S:DIRECT-xyZ9:ILCE-6400;P:pass\\;wo\\:rd;;"
         let parsed = CameraQRParser.parse(payload)
         XCTAssertEqual(parsed?.ssid, "DIRECT-xyZ9:ILCE-6400")
-        XCTAssertEqual(parsed?.password, "pass;word")
+        XCTAssertEqual(parsed?.password, "pass;wo:rd")
         XCTAssertEqual(parsed?.modelHint, "ILCE-6400")
     }
 
-    func testParseDeviceDescription() {
+    func testParseDeviceDescriptionNormalizesFullControlURL() {
         let xml = """
         <?xml version="1.0"?>
         <root xmlns="urn:schemas-upnp-org:device-1-0">
           <device>
-            <friendlyName>ILCE-6600</friendlyName>
+            <friendlyName>SonyMediaServer</friendlyName>
             <modelName>ILCE-6600</modelName>
             <serviceList>
               <service>
                 <serviceType>urn:schemas-upnp-org:service:ContentDirectory:1</serviceType>
-                <controlURL>/upnp/control/ContentDirectory</controlURL>
+                <controlURL>http://192.168.122.1:64321/upnp/control/ContentDirectory</controlURL>
               </service>
               <service>
                 <serviceType>urn:schemas-sony-com:service:XPushList:1</serviceType>
-                <controlURL>/upnp/control/XPushList</controlURL>
+                <controlURL>upnp/control/XPushList</controlURL>
               </service>
             </serviceList>
           </device>
         </root>
         """
-        let info = SonyXMLParser.parseDeviceDescription(
+        let desc = UPnPXMLParser.parseDeviceDescription(
             data: Data(xml.utf8),
+            vendor: .sony,
             host: "192.168.122.1",
             port: 64321
         )
-        XCTAssertEqual(info.friendlyName, "ILCE-6600")
-        XCTAssertEqual(info.contentDirectoryControlPath, "/upnp/control/ContentDirectory")
-        XCTAssertEqual(info.pushListControlPath, "/upnp/control/XPushList")
+        XCTAssertEqual(desc.info.displayName, "ILCE-6600")
+        XCTAssertEqual(desc.contentDirectoryControlPath, "/upnp/control/ContentDirectory")
+        XCTAssertEqual(desc.pushListControlPath, "/upnp/control/XPushList")
     }
 
-    func testGenericUPnPNamesIgnored() {
-        XCTAssertTrue(SonyXMLParser.isGenericName("SonyMediaServer"))
-        XCTAssertTrue(SonyXMLParser.isGenericName("SonyImagingDevice"))
-        XCTAssertTrue(SonyXMLParser.isGenericName("Sony Imaging Device"))
-        XCTAssertFalse(SonyXMLParser.isGenericName("ILCE-6600"))
+    func testGenericUPnPNamesExactMatch() {
+        XCTAssertTrue(UPnPXMLParser.isGenericName("SonyMediaServer"))
+        XCTAssertTrue(UPnPXMLParser.isGenericName("SonyImagingDevice"))
+        XCTAssertTrue(UPnPXMLParser.isGenericName("Sony Imaging Device"))
+        XCTAssertFalse(UPnPXMLParser.isGenericName("ILCE-6600"))
+        XCTAssertFalse(UPnPXMLParser.isGenericName("ILCE-7M4 MediaServer"))
     }
 
-    func testParseBrowseDoubleEncodedXML() throws {
+    func testParseBrowseDoubleEncodedXMLAndOriginalSelection() throws {
         let inner = """
         &lt;DIDL-Lite xmlns=&quot;urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/&quot; xmlns:dc=&quot;http://purl.org/dc/elements/1.1/&quot;&gt;
           &lt;item id=&quot;0001&quot;&gt;
-            &lt;dc:title&gt;DSC01234.JPG&lt;/dc:title&gt;
+            &lt;dc:title&gt;Mom &amp;amp; Dad.JPG&lt;/dc:title&gt;
             &lt;dc:date&gt;2026-11-28T15:00:00&lt;/dc:date&gt;
-            &lt;res protocolInfo=&quot;http-get:*:image/jpeg:DLNA.ORG_PN=JPEG_TN&quot;&gt;http://192.168.122.1:60151/TN_DSC01234.JPG&lt;/res&gt;
-            &lt;res size=&quot;8421000&quot; resolution=&quot;6000x4000&quot; protocolInfo=&quot;http-get:*:image/jpeg:DLNA.ORG_PN=JPEG_LRG&quot;&gt;http://192.168.122.1:60151/DSC01234.JPG&lt;/res&gt;
+            &lt;res size=&quot;90000&quot; protocolInfo=&quot;http-get:*:image/jpeg:DLNA.ORG_PN=JPEG_TN&quot;&gt;http://192.168.122.1:60151/TN_DSC01234.JPG&lt;/res&gt;
+            &lt;res resolution=&quot;6000x4000&quot; protocolInfo=&quot;http-get:*:image/jpeg:DLNA.ORG_PN=JPEG_LRG&quot;&gt;http://192.168.122.1:60151/DSC01234.JPG&lt;/res&gt;
           &lt;/item&gt;
         &lt;/DIDL-Lite&gt;
         """
@@ -92,20 +93,31 @@ final class ShutterPlusPlusTests: XCTestCase {
             <u:BrowseResponse xmlns:u="urn:schemas-upnp-org:service:ContentDirectory:1">
               <Result>\(inner)</Result>
               <NumberReturned>1</NumberReturned>
-              <TotalMatches>1</TotalMatches>
+              <TotalMatches>0</TotalMatches>
             </u:BrowseResponse>
           </s:Body>
         </s:Envelope>
         """
 
-        let page = try SonyXMLParser.parseBrowseResponse(data: Data(soap.utf8), folderName: "PushRoot")
+        let page = try UPnPXMLParser.parseBrowseResponse(
+            data: Data(soap.utf8),
+            mode: .cameraSelected,
+            folderName: nil
+        )
         XCTAssertEqual(page.numberReturned, 1)
-        XCTAssertEqual(page.totalMatches, 1)
-        XCTAssertEqual(page.items.count, 1)
+        XCTAssertEqual(page.totalMatches, 0)
         let photo = try XCTUnwrap(page.items.first)
-        XCTAssertEqual(photo.title, "DSC01234.JPG")
+        XCTAssertEqual(photo.title, "Mom & Dad.JPG")
+        XCTAssertEqual(photo.dayKey, "2026-11-28")
         XCTAssertEqual(photo.thumbnailURL?.lastPathComponent, "TN_DSC01234.JPG")
+        // Even though only TN has a `size` attribute, Original must pick JPEG_LRG, not TN.
         XCTAssertEqual(photo.bestResource(for: .original)?.url.lastPathComponent, "DSC01234.JPG")
-        XCTAssertEqual(photo.estimatedBytes, 8421000)
+    }
+
+    func testNormalizedFilenamePreservesCaseInsensitiveExtensions() {
+        XCTAssertEqual(PhotoLibrarySaver.normalizedFilename("DSC001.jpeg", defaultExtension: "JPG"), "DSC001.jpeg")
+        XCTAssertEqual(PhotoLibrarySaver.normalizedFilename("DSC001.Jpg", defaultExtension: "JPG"), "DSC001.Jpg")
+        XCTAssertEqual(PhotoLibrarySaver.normalizedFilename("P100001.RW2", defaultExtension: "JPG"), "P100001.RW2")
+        XCTAssertEqual(PhotoLibrarySaver.normalizedFilename("DSC001", defaultExtension: "JPG"), "DSC001.JPG")
     }
 }

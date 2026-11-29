@@ -34,10 +34,9 @@ targets:
           - UIInterfaceOrientationPortraitUpsideDown
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
-        NSCameraUsageDescription: "Scan the Wi-Fi QR code displayed on your Sony camera."
-        NSLocalNetworkUsageDescription: "Connect to your Sony camera over local Wi-Fi to browse and transfer photos."
+        NSCameraUsageDescription: "Scan the Wi-Fi QR code displayed on your camera."
+        NSLocalNetworkUsageDescription: "Connect to your camera over local Wi-Fi to browse and transfer photos."
         NSPhotoLibraryAddUsageDescription: "Save transferred photos from your camera to your Photo Library."
-        NSPhotoLibraryUsageDescription: "Save transferred photos and organize them into a camera album."
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
           NSAllowsArbitraryLoads: true

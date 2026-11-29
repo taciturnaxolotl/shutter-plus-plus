@@ -3,6 +3,7 @@ import SwiftUI
 struct SettingsSheet: View {
     @ObservedObject var store: CameraStore
     @Environment(\.dismiss) private var dismiss
+    @State private var confirmClearHistory = false
 
     var body: some View {
         NavigationStack {
@@ -20,14 +21,14 @@ struct SettingsSheet: View {
                 Section("History") {
                     LabeledContent("Tracked imports", value: "\(store.importedKeys.count)")
                     Button("Clear Import History", role: .destructive) {
-                        store.clearImportHistory()
+                        confirmClearHistory = true
                     }
                     .disabled(store.importedKeys.isEmpty)
                 }
 
                 Section("About") {
-                    LabeledContent("Protocol", value: "Sony UPnP / SOAP")
-                    LabeledContent("Format", value: "JPEG (Wi-Fi)")
+                    LabeledContent("Supported", value: "Sony Alpha, Lumix")
+                    LabeledContent("Format", value: "JPEG over Wi-Fi")
                 }
             }
             .navigationTitle("Settings")
@@ -36,6 +37,18 @@ struct SettingsSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
                 }
+            }
+            .confirmationDialog(
+                "Clear Import History?",
+                isPresented: $confirmClearHistory,
+                titleVisibility: .visible
+            ) {
+                Button("Clear History", role: .destructive) {
+                    store.clearImportHistory()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Previously saved photos will appear as New again. Photos already in your library won't be deleted.")
             }
         }
     }

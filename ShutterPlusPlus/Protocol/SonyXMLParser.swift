@@ -1,28 +1,57 @@
 import Foundation
 
-enum SonyXMLParser {
-    // MARK: - Device Description (DmsDescPush.xml)
+struct UPnPDeviceDescription: Equatable, Sendable {
+    let info: CameraDeviceInfo
+    let contentDirectoryControlPath: String
+    let pushListControlPath: String
+}
 
-    static func parseDeviceDescription(data: Data, host: String, port: Int) -> CameraDeviceInfo {
+enum UPnPXMLParser {
+    private static let genericNames: Set<String> = [
+        "sonymediaserver",
+        "sonyimagingdevice",
+        "mediaserver",
+        "imagingdevice",
+        "sonycamera",
+        "panasoniccamera",
+        "dms"
+    ]
+
+    static func isGenericName(_ name: String) -> Bool {
+        let collapsed = name.lowercased().filter { $0.isLetter || $0.isNumber }
+        return collapsed.isEmpty || genericNames.contains(collapsed)
+    }
+
+    static func parseDeviceDescription(
+        data: Data,
+        vendor: CameraVendor,
+        host: String,
+        port: Int
+    ) -> UPnPDeviceDescription {
         let delegate = DeviceDescParserDelegate()
         let parser = XMLParser(data: data)
         parser.delegate = delegate
         parser.parse()
 
         let resolvedName: String
-        if !delegate.friendlyName.isEmpty && !isGenericName(delegate.friendlyName) {
+        if !isGenericName(delegate.friendlyName) {
             resolvedName = delegate.friendlyName
-        } else if !delegate.modelName.isEmpty && !isGenericName(delegate.modelName) {
+        } else if !isGenericName(delegate.modelName) {
             resolvedName = delegate.modelName
         } else {
-            resolvedName = "Sony Camera"
+            resolvedName = "\(vendor.displayName) Camera"
         }
 
-        return CameraDeviceInfo(
-            friendlyName: resolvedName,
+        let info = CameraDeviceInfo(
+            displayName: resolvedName,
             modelName: delegate.modelName.isEmpty ? resolvedName : delegate.modelName,
+            vendor: vendor,
             host: host,
-            port: port,
+            port: port
+        )
+
+        return UPnPDeviceDescription(
+            info: info,
             contentDirectoryControlPath: normalizeControlPath(
                 delegate.contentDirectoryControlURL ?? "/upnp/control/ContentDirectory"
             ),
@@ -32,34 +61,18 @@ enum SonyXMLParser {
         )
     }
 
-    static func isGenericName(_ name: String) -> Bool {
-        let collapsed = name
-            .lowercased()
-            .filter { $0.isLetter || $0.isNumber }
-        return collapsed.isEmpty
-            || collapsed.contains("mediaserver")
-            || collapsed.contains("imagingdevice")
-            || collapsed == "sonycamera"
-            || collapsed == "dms"
-    }
-
-    private static func normalizeControlPath(_ path: String) -> String {
-        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://"),
-           let url = URL(string: trimmed) {
-            return url.path
-        }
-        return trimmed.hasPrefix("/") ? trimmed : "/" + trimmed
-    }
-
-    // MARK: - ContentDirectory#Browse Response
-
-    static func parseBrowseResponse(data: Data, folderName: String) throws -> BrowsePage {
+    static func parseBrowseResponse(
+        data: Data,
+        mode: TransferMode,
+        folderName: String?
+    ) throws -> BrowsePage {
         let outerDelegate = BrowseOuterParserDelegate()
         let outerParser = XMLParser(data: data)
         outerParser.delegate = outerDelegate
         guard outerParser.parse() else {
-            throw SonyCameraError.xmlParseFailed(outerParser.parserError?.localizedDescription ?? "Invalid SOAP XML")
+            throw CameraTransportError.xmlParseFailed(
+                outerParser.parserError?.localizedDescription ?? "Invalid SOAP XML"
+            )
         }
 
         let innerXML = outerDelegate.resultXML.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -72,11 +85,13 @@ enum SonyXMLParser {
             )
         }
 
-        let innerDelegate = DIDLLiteParserDelegate(folderName: folderName)
+        let innerDelegate = DIDLLiteParserDelegate(mode: mode, folderName: folderName)
         let innerParser = XMLParser(data: innerData)
         innerParser.delegate = innerDelegate
         guard innerParser.parse() else {
-            throw SonyCameraError.xmlParseFailed(innerParser.parserError?.localizedDescription ?? "Invalid DIDL-Lite XML")
+            throw CameraTransportError.xmlParseFailed(
+                innerParser.parserError?.localizedDescription ?? "Invalid DIDL-Lite XML"
+            )
         }
 
         return BrowsePage(
@@ -85,6 +100,30 @@ enum SonyXMLParser {
             numberReturned: outerDelegate.numberReturned,
             totalMatches: outerDelegate.totalMatches
         )
+    }
+
+    static func classifyVariant(protocolInfo: String?, url: URL) -> ResourceVariant {
+        let info = protocolInfo?.uppercased() ?? ""
+        // Sony DLNA profiles + Panasonic CAM_* profiles
+        if info.contains("CAM_RAW_JPG") { return .original }
+        if info.contains("CAM_RAW") || url.pathExtension.uppercased() == "RW2" || url.pathExtension.uppercased() == "RAW" {
+            return .raw
+        }
+        if info.contains("JPEG_TN") || info.contains("CAM_TN") { return .thumbnail }
+        if info.contains("JPEG_SM") { return .small }
+        if info.contains("CAM_LRGTN") { return .small }
+        if info.contains("JPEG_LRG") { return .large }
+        if info.contains("JPEG_ORG") || info.contains("CAM_ORG") { return .original }
+        return .unknown
+    }
+
+    private static func normalizeControlPath(_ path: String) -> String {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://"),
+           let url = URL(string: trimmed) {
+            return url.path
+        }
+        return trimmed.hasPrefix("/") ? trimmed : "/" + trimmed
     }
 }
 
@@ -96,7 +135,6 @@ private final class DeviceDescParserDelegate: NSObject, XMLParserDelegate {
     var contentDirectoryControlURL: String?
     var pushListControlURL: String?
 
-    private var currentElement = ""
     private var currentText = ""
     private var inService = false
     private var currentServiceType = ""
@@ -109,10 +147,8 @@ private final class DeviceDescParserDelegate: NSObject, XMLParserDelegate {
         qualifiedName qName: String?,
         attributes attributeDict: [String: String] = [:]
     ) {
-        let local = stripNamespace(elementName)
-        currentElement = local
         currentText = ""
-        if local == "service" {
+        if stripNamespace(elementName) == "service" {
             inService = true
             currentServiceType = ""
             currentControlURL = ""
@@ -205,7 +241,8 @@ private final class BrowseOuterParserDelegate: NSObject, XMLParserDelegate {
 }
 
 private final class DIDLLiteParserDelegate: NSObject, XMLParserDelegate {
-    let folderName: String
+    let mode: TransferMode
+    let folderName: String?
     var containers: [CameraContainer] = []
     var items: [CameraPhoto] = []
 
@@ -220,11 +257,12 @@ private final class DIDLLiteParserDelegate: NSObject, XMLParserDelegate {
 
     private var activeID = ""
     private var activeTitle = ""
-    private var activeDate: String?
+    private var activeDateString: String?
     private var activeResources: [CameraPhotoResource] = []
     private var activeResAttributes: [String: String]?
 
-    init(folderName: String) {
+    init(mode: TransferMode, folderName: String?) {
+        self.mode = mode
         self.folderName = folderName
     }
 
@@ -247,7 +285,7 @@ private final class DIDLLiteParserDelegate: NSObject, XMLParserDelegate {
             scope = .item
             activeID = attributeDict["id"] ?? UUID().uuidString
             activeTitle = ""
-            activeDate = nil
+            activeDateString = nil
             activeResources = []
         case "res":
             if scope == .item {
@@ -284,14 +322,17 @@ private final class DIDLLiteParserDelegate: NSObject, XMLParserDelegate {
             case "title":
                 activeTitle = trimmed
             case "date":
-                if !trimmed.isEmpty { activeDate = trimmed }
+                if !trimmed.isEmpty { activeDateString = trimmed }
             case "res":
                 if let attrs = activeResAttributes, let url = URL(string: trimmed) {
-                    let size = attrs["size"].flatMap(Int.init)
-                    let resolution = attrs["resolution"]
-                    let proto = attrs["protocolInfo"]
+                    let variant = UPnPXMLParser.classifyVariant(protocolInfo: attrs["protocolInfo"], url: url)
                     activeResources.append(
-                        CameraPhotoResource(url: url, sizeBytes: size, resolution: resolution, protocolInfo: proto)
+                        CameraPhotoResource(
+                            url: url,
+                            variant: variant,
+                            sizeBytes: attrs["size"].flatMap(Int.init),
+                            resolution: attrs["resolution"]
+                        )
                     )
                 }
                 activeResAttributes = nil
@@ -301,8 +342,9 @@ private final class DIDLLiteParserDelegate: NSObject, XMLParserDelegate {
                         CameraPhoto(
                             id: activeID,
                             title: activeTitle.isEmpty ? activeID : activeTitle,
+                            mode: mode,
                             folderName: folderName,
-                            dateString: activeDate,
+                            date: PhotoDateFormatter.parseCameraDate(activeDateString),
                             resources: activeResources
                         )
                     )

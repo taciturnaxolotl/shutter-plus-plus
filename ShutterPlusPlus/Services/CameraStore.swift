@@ -20,9 +20,10 @@ final class CameraStore: ObservableObject {
     }
 
     @Published private(set) var importedKeys: Set<String> = []
+    private var importedDirty = false
 
     private static let camerasKey = "shutterpp.savedCameras.v1"
-    private static let importedKey = "shutterpp.importedKeys.v1"
+    private static let importedKey = "shutterpp.importedKeys.v2"
     private static let qualityKey = "shutterpp.quality.v1"
     private static let autoSaveKey = "shutterpp.autoSavePush.v1"
     private static let skipSavedKey = "shutterpp.skipSaved.v1"
@@ -31,58 +32,81 @@ final class CameraStore: ObservableObject {
         load()
     }
 
-    func upsertCamera(_ camera: SavedCamera) {
+    @discardableResult
+    func upsertCamera(_ camera: SavedCamera) -> SavedCamera {
         if let idx = savedCameras.firstIndex(where: { $0.ssid == camera.ssid }) {
-            var updated = camera
-            updated.lastConnected = camera.lastConnected ?? savedCameras[idx].lastConnected
-            savedCameras[idx] = updated
+            // Preserve existing camera UUID and lastConnected on re-scan.
+            let existing = savedCameras[idx]
+            let merged = SavedCamera(
+                id: existing.id,
+                name: UPnPXMLParser.isGenericName(camera.name) ? existing.name : camera.name,
+                ssid: camera.ssid,
+                password: camera.password,
+                vendor: camera.vendor,
+                host: camera.host,
+                port: camera.port,
+                lastConnected: camera.lastConnected ?? existing.lastConnected
+            )
+            savedCameras[idx] = merged
+            persistCameras()
+            return merged
         } else {
             savedCameras.insert(camera, at: 0)
+            persistCameras()
+            return camera
         }
-        persistCameras()
     }
 
-    func markConnected(ssid: String, friendlyName: String? = nil) {
-        guard let idx = savedCameras.firstIndex(where: { $0.ssid == ssid }) else { return }
+    func markConnected(cameraID: UUID, resolvedName: String?) {
+        guard let idx = savedCameras.firstIndex(where: { $0.id == cameraID }) else { return }
         savedCameras[idx].lastConnected = Date()
-        // Only adopt the UPnP name if we don't already have a real camera name.
-        if SonyXMLParser.isGenericName(savedCameras[idx].name),
-           let friendlyName,
-           !SonyXMLParser.isGenericName(friendlyName) {
-            savedCameras[idx].name = friendlyName
+        if UPnPXMLParser.isGenericName(savedCameras[idx].name),
+           let resolvedName,
+           !UPnPXMLParser.isGenericName(resolvedName) {
+            savedCameras[idx].name = resolvedName
         }
         persistCameras()
     }
 
-    func removeCamera(_ camera: SavedCamera) {
-        savedCameras.removeAll { $0.id == camera.id }
+    func removeCameras(at offsets: IndexSet) {
+        let idsToRemove = Set(offsets.compactMap { savedCameras.indices.contains($0) ? savedCameras[$0].id : nil })
+        savedCameras.removeAll { idsToRemove.contains($0.id) }
         persistCameras()
     }
 
-    func dedupeKey(for photo: CameraPhoto) -> String {
-        "\(photo.folderName)/\(photo.title)/\(photo.estimatedBytes ?? 0)"
+    func dedupeKey(for photo: CameraPhoto, cameraScope: String) -> String {
+        "\(cameraScope)::\(photo.itemDedupeKey)"
     }
 
-    func isImported(_ photo: CameraPhoto) -> Bool {
-        importedKeys.contains(dedupeKey(for: photo))
+    func isImported(_ photo: CameraPhoto, cameraScope: String) -> Bool {
+        importedKeys.contains(dedupeKey(for: photo, cameraScope: cameraScope))
     }
 
-    func markImported(_ photo: CameraPhoto) {
-        importedKeys.insert(dedupeKey(for: photo))
+    /// Marks imported in memory; call `flushImportHistory()` at batch boundaries so we avoid O(n^2) UserDefaults writes.
+    func markImported(_ photo: CameraPhoto, cameraScope: String) {
+        let key = dedupeKey(for: photo, cameraScope: cameraScope)
+        if importedKeys.insert(key).inserted {
+            importedDirty = true
+        }
+    }
+
+    func flushImportHistory() {
+        guard importedDirty else { return }
+        importedDirty = false
         UserDefaults.standard.set(Array(importedKeys), forKey: Self.importedKey)
     }
 
     func clearImportHistory() {
         importedKeys.removeAll()
+        importedDirty = false
         UserDefaults.standard.removeObject(forKey: Self.importedKey)
     }
 
     private func load() {
         if let data = UserDefaults.standard.data(forKey: Self.camerasKey),
            var decoded = try? JSONDecoder().decode([SavedCamera].self, from: data) {
-            // Heal any saved cameras previously overwritten with generic UPnP names like "SonyMediaServer".
             var healed = false
-            for idx in decoded.indices where SonyXMLParser.isGenericName(decoded[idx].name) {
+            for idx in decoded.indices where UPnPXMLParser.isGenericName(decoded[idx].name) {
                 if let colon = decoded[idx].ssid.firstIndex(of: ":") {
                     let model = String(decoded[idx].ssid[decoded[idx].ssid.index(after: colon)...])
                     if !model.isEmpty {

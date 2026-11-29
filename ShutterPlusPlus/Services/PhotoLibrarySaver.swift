@@ -15,9 +15,7 @@ enum PhotoSaveError: LocalizedError {
     }
 }
 
-final class PhotoLibrarySaver {
-    private let albumName = "shutter++"
-
+final class PhotoLibrarySaver: Sendable {
     func requestAccess() async throws {
         let status = PHPhotoLibrary.authorizationStatus(for: .addOnly)
         switch status {
@@ -33,14 +31,12 @@ final class PhotoLibrarySaver {
         }
     }
 
-    /// Saves raw JPEG bytes directly to Photos so EXIF metadata (camera, lens, shutter, ISO, date) is preserved verbatim.
+    /// Saves raw JPEG bytes directly to Photos so camera EXIF metadata is preserved verbatim.
     func saveJPEG(_ data: Data, filename: String) async throws {
         try await requestAccess()
 
         let options = PHAssetResourceCreationOptions()
-        options.originalFilename = filename.hasSuffix(".JPG") || filename.hasSuffix(".jpg")
-            ? filename
-            : "\(filename).JPG"
+        options.originalFilename = Self.normalizedFilename(filename, defaultExtension: "JPG")
 
         do {
             try await PHPhotoLibrary.shared().performChanges {
@@ -50,5 +46,13 @@ final class PhotoLibrarySaver {
         } catch {
             throw PhotoSaveError.saveFailed(error.localizedDescription)
         }
+    }
+
+    static func normalizedFilename(_ filename: String, defaultExtension: String) -> String {
+        let ext = (filename as NSString).pathExtension.lowercased()
+        if ["jpg", "jpeg", "rw2", "arw", "dng", "raw", "heic"].contains(ext) {
+            return filename
+        }
+        return "\(filename).\(defaultExtension)"
     }
 }

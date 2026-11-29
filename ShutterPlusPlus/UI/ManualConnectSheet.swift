@@ -4,24 +4,53 @@ struct ManualConnectSheet: View {
     let onConnect: (SavedCamera) -> Void
     @Environment(\.dismiss) private var dismiss
 
-    @State private var name = "ILCE-6600"
-    @State private var ssid = "DIRECT-"
+    @State private var vendor: CameraVendor = .sony
+    @State private var name = ""
+    @State private var ssid = ""
     @State private var password = ""
-    @State private var host = "192.168.122.1"
-    @State private var port = "64321"
+    @State private var host = CameraVendor.sony.defaultHost
+    @State private var port = "\(CameraVendor.sony.defaultPort)"
+
+    private var parsedPort: Int? {
+        guard let p = Int(port.trimmingCharacters(in: .whitespaces)), (1...65535).contains(p) else {
+            return nil
+        }
+        return p
+    }
+
+    private var canConnect: Bool {
+        !ssid.trimmingCharacters(in: .whitespaces).isEmpty
+            && !password.isEmpty
+            && !host.trimmingCharacters(in: .whitespaces).isEmpty
+            && parsedPort != nil
+    }
 
     var body: some View {
         NavigationStack {
             Form {
+                Section("Camera") {
+                    Picker("Brand", selection: $vendor) {
+                        ForEach(CameraVendor.allCases, id: \.self) { v in
+                            Text(v.displayName).tag(v)
+                        }
+                    }
+                    .onChange(of: vendor) { _, newVendor in
+                        host = newVendor.defaultHost
+                        port = "\(newVendor.defaultPort)"
+                    }
+
+                    TextField("Name (optional)", text: $name)
+                }
+
                 Section("Camera Wi-Fi") {
-                    TextField("Name (e.g. a6600)", text: $name)
-                    TextField("SSID (DIRECT-...)", text: $ssid)
+                    TextField("SSID (e.g. DIRECT-…)", text: $ssid)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                     SecureField("Password", text: $password)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 }
+
                 Section("Endpoint") {
                     TextField("Host IP", text: $host)
                         .keyboardType(.decimalPad)
@@ -37,17 +66,21 @@ struct ManualConnectSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Connect") {
+                        guard let validPort = parsedPort else { return }
+                        let cleanSSID = ssid.trimmingCharacters(in: .whitespaces)
+                        let cleanName = name.trimmingCharacters(in: .whitespaces)
                         let camera = SavedCamera(
-                            name: name.isEmpty ? ssid : name,
-                            ssid: ssid.trimmingCharacters(in: .whitespaces),
-                            password: password.trimmingCharacters(in: .whitespaces),
-                            host: host.isEmpty ? "192.168.122.1" : host,
-                            port: Int(port) ?? 64321
+                            name: cleanName.isEmpty ? cleanSSID : cleanName,
+                            ssid: cleanSSID,
+                            password: password,
+                            vendor: vendor,
+                            host: host.trimmingCharacters(in: .whitespaces),
+                            port: validPort
                         )
                         onConnect(camera)
                         dismiss()
                     }
-                    .disabled(ssid.trimmingCharacters(in: .whitespaces).isEmpty || password.isEmpty)
+                    .disabled(!canConnect)
                 }
             }
         }

@@ -1,24 +1,7 @@
+import Combine
 import Foundation
 import Network
 import SwiftUI
-
-enum SessionState: Equatable {
-    case idle
-    case joiningWiFi(String)
-    case probing
-    case loadingPhotos
-    case connected(CameraDeviceInfo, TransferMode)
-    case error(String)
-
-    var isBusy: Bool {
-        switch self {
-        case .joiningWiFi, .probing, .loadingPhotos:
-            return true
-        default:
-            return false
-        }
-    }
-}
 
 struct PhotoSection: Identifiable, Equatable {
     let id: String
@@ -26,113 +9,178 @@ struct PhotoSection: Identifiable, Equatable {
     let photos: [CameraPhoto]
 }
 
+struct ConnectedSession: Equatable {
+    let id: UUID
+    let info: CameraDeviceInfo
+    let cameraScope: String
+    var mode: TransferMode
+    var isListing: Bool
+}
+
+enum ConnectionPhase: Equatable {
+    case idle
+    case joiningWiFi(cameraID: UUID?, name: String)
+    case probing
+    case loadingInitial
+}
+
 @MainActor
 final class CameraSessionViewModel: ObservableObject {
-    @Published var state: SessionState = .idle
-    @Published var photos: [CameraPhoto] = []
-    @Published var isLoadingMore: Bool = false
+    @Published private(set) var phase: ConnectionPhase = .idle
+    @Published private(set) var activeSession: ConnectedSession?
+    @Published private(set) var photos: [CameraPhoto] = []
+    @Published private(set) var displayedSections: [PhotoSection] = []
+    @Published private(set) var displayedPhotos: [CameraPhoto] = []
+    @Published private(set) var newPhotoCount: Int = 0
+    @Published var onlyNew: Bool = false {
+        didSet { rebuildSections() }
+    }
     @Published var selectedIDs: Set<String> = []
-    @Published var transferProgress: TransferProgress?
-    @Published var statusBanner: String?
-    @Published var activeSSID: String?
-    @Published var connectingCameraID: UUID?
+    @Published private(set) var transferProgress: TransferProgress?
+    @Published var banner: StatusBanner?
 
     let store: CameraStore
     private let wifi = WiFiManager()
     private let saver = PhotoLibrarySaver()
-    private var transport: (any CameraTransport)?
-    private var connectedInfo: CameraDeviceInfo?
+
+    private var activeTransport: (any CameraTransport)?
+    private var activeSSID: String?
+    private var activeAttemptID: UUID?
 
     private var connectTask: Task<Void, Never>?
+    private var listingTask: Task<Void, Never>?
+    private var transferTask: Task<Void, Never>?
     private var heartbeatTask: Task<Void, Never>?
     private var pathMonitor: NWPathMonitor?
+    private var pathMonitorSawInitial = false
     private var idleMonitor: NWPathMonitor?
+    private var listingSeenIDs: Set<String> = []
+    private var listingReceivedFirstBatch = false
+    private var isTransferReserved = false
     private var cancelTransferRequested = false
-    private var isAutoProbing = false
+    private var cancellables: Set<AnyCancellable> = []
+
+    var isBusyConnecting: Bool {
+        phase != .idle
+    }
+
+    var isTransferring: Bool {
+        isTransferReserved || transferProgress != nil
+    }
+
+    var connectingCameraID: UUID? {
+        if case .joiningWiFi(let id, _) = phase { return id }
+        return nil
+    }
 
     init(store: CameraStore) {
         self.store = store
+        // Recompute sections & new count when import history changes (e.g. Clear Import History in Settings).
+        store.$importedKeys
+            .sink { [weak self] _ in
+                self?.rebuildSections()
+            }
+            .store(in: &cancellables)
         startIdleDiscovery()
     }
 
     deinit {
         connectTask?.cancel()
+        listingTask?.cancel()
+        transferTask?.cancel()
         heartbeatTask?.cancel()
         pathMonitor?.cancel()
         idleMonitor?.cancel()
     }
 
-    // MARK: - Grouped Sections
+    // MARK: - Section Memoization
 
-    func sections(onlyNew: Bool) -> [PhotoSection] {
-        let filtered = onlyNew ? photos.filter { !store.isImported($0) } : photos
+    private func rebuildSections() {
+        let scope = activeSession?.cameraScope ?? ""
+        let mode = activeSession?.mode ?? .browseAll
+
+        var newCount = 0
         var order: [String] = []
         var titles: [String: String] = [:]
         var buckets: [String: [CameraPhoto]] = [:]
 
-        for photo in filtered {
+        for photo in photos {
+            let imported = !scope.isEmpty && store.isImported(photo, cameraScope: scope)
+            if !imported { newCount += 1 }
+            if onlyNew && imported { continue }
+
             let key = photo.dayKey
             if buckets[key] == nil {
                 order.append(key)
-                titles[key] = photo.displaySectionTitle
+                titles[key] = PhotoDateFormatter.sectionTitle(for: key, fallbackMode: mode)
                 buckets[key] = []
             }
             buckets[key]?.append(photo)
         }
 
-        return order.compactMap { key in
+        newPhotoCount = newCount
+        let built = order.compactMap { key -> PhotoSection? in
             guard let items = buckets[key], !items.isEmpty else { return nil }
             return PhotoSection(id: key, title: titles[key] ?? key, photos: items)
         }
+        displayedSections = built
+        displayedPhotos = built.flatMap(\.photos)
+
+        // Keep selection consistent with visible photos.
+        if !selectedIDs.isEmpty {
+            let visibleIDs = Set(displayedPhotos.map(\.id))
+            selectedIDs.formIntersection(visibleIDs)
+        }
     }
 
-    // MARK: - Auto-Detection
+    func isImported(_ photo: CameraPhoto) -> Bool {
+        guard let scope = activeSession?.cameraScope else { return false }
+        return store.isImported(photo, cameraScope: scope)
+    }
 
-    /// Silently checks if the phone is already on a Sony camera's Wi-Fi network.
-    /// Connects automatically if found; stays quiet if not.
-    func autoDetectIfIdle() async {
-        guard case .idle = state, !isAutoProbing else { return }
-        isAutoProbing = true
-        defer { isAutoProbing = false }
+    // MARK: - Auto-Detection & Lifecycle
 
-        let client = SonySOAPClient()
-        guard var info = try? await client.probe(timeout: 1.2) else { return }
-        guard case .idle = state else { return }
+    func autoDetectIfIdle() {
+        guard activeSession == nil, phase == .idle, connectTask == nil else { return }
 
-        if SonyXMLParser.isGenericName(info.friendlyName) {
-            let currentSSID = await wifi.currentSSID()
-            let matched = store.savedCameras.first(where: { $0.ssid == currentSSID })
-                ?? (store.savedCameras.count == 1 ? store.savedCameras.first : nil)
-            if let matched {
-                info = CameraDeviceInfo(
-                    friendlyName: matched.name,
-                    modelName: matched.name,
-                    host: info.host,
-                    port: info.port,
-                    contentDirectoryControlPath: info.contentDirectoryControlPath,
-                    pushListControlPath: info.pushListControlPath
-                )
+        let attemptID = UUID()
+        activeAttemptID = attemptID
+
+        connectTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.activeAttemptID == attemptID {
+                    self.connectTask = nil
+                    self.activeAttemptID = nil
+                }
             }
-        }
 
-        self.transport = client
-        self.connectedInfo = info
-        self.statusBanner = nil
-        await refreshPhotos()
+            let client = SonySOAPClient()
+            guard let info = try? await client.probe(timeout: 1.2) else {
+                await client.close()
+                return
+            }
+            guard !Task.isCancelled, self.activeAttemptID == attemptID, self.activeSession == nil else {
+                await client.close()
+                return
+            }
+
+            let scope = "\(info.vendor.rawValue):\(info.host):\(info.modelName)"
+            await self.adoptSession(client: client, info: info, cameraScope: scope, ssid: nil)
+        }
     }
 
     func handleSceneActive() async {
-        switch state {
-        case .connected(let info, _):
-            guard let client = transport, transferProgress == nil else { return }
-            let alive = await client.isReachable(info: info)
+        if let session = activeSession, let client = activeTransport {
+            guard !isTransferring else { return }
+            let sessionID = session.id
+            let alive = await client.isAlive(info: session.info)
+            guard activeSession?.id == sessionID else { return }
             if !alive {
-                handleUnexpectedDisconnect(reason: "Camera disconnected.")
+                await teardownSession(banner: StatusBanner(kind: .info, text: "Camera disconnected."), notifyCamera: false)
             }
-        case .idle, .error:
-            await autoDetectIfIdle()
-        default:
-            break
+        } else {
+            autoDetectIfIdle()
         }
     }
 
@@ -142,160 +190,230 @@ final class CameraSessionViewModel: ObservableObject {
         monitor.pathUpdateHandler = { [weak self] path in
             guard path.status == .satisfied else { return }
             Task { @MainActor [weak self] in
-                await self?.autoDetectIfIdle()
+                self?.autoDetectIfIdle()
             }
         }
         monitor.start(queue: DispatchQueue(label: "sh.dunkirk.shutterpp.idle-wifi"))
         idleMonitor = monitor
     }
 
-    // MARK: - Connection Flows
+    // MARK: - Explicit Connection Flows
 
-    func connectFromQR(_ rawPayload: String) {
-        guard let parsed = CameraQRParser.parse(rawPayload) else {
-            state = .error("That QR code isn't from a Sony camera.")
-            return
-        }
+    func connect(parsedQR: ParsedCameraQR) {
         let camera = SavedCamera(
-            name: parsed.modelHint ?? parsed.ssid,
-            ssid: parsed.ssid,
-            password: parsed.password,
-            host: parsed.hostHint ?? "192.168.122.1"
+            name: parsedQR.modelHint ?? parsedQR.ssid,
+            ssid: parsedQR.ssid,
+            password: parsedQR.password,
+            vendor: parsedQR.vendor,
+            host: parsedQR.hostHint ?? parsedQR.vendor.defaultHost,
+            port: parsedQR.vendor.defaultPort
         )
-        store.upsertCamera(camera)
-        connect(to: camera)
+        addAndConnect(camera)
+    }
+
+    func addAndConnect(_ camera: SavedCamera) {
+        let saved = store.upsertCamera(camera)
+        connect(to: saved)
     }
 
     func connect(to camera: SavedCamera) {
-        connectTask?.cancel()
-        stopMonitoring()
-        connectingCameraID = camera.id
-        statusBanner = nil
-        state = .joiningWiFi(camera.name)
+        cancelConnect()
+
+        let attemptID = UUID()
+        activeAttemptID = attemptID
+        banner = nil
+        phase = .joiningWiFi(cameraID: camera.id, name: camera.name)
 
         connectTask = Task { [weak self] in
             guard let self else { return }
-            defer { self.connectingCameraID = nil }
+            defer {
+                if self.activeAttemptID == attemptID {
+                    self.connectTask = nil
+                    self.activeAttemptID = nil
+                }
+            }
 
             do {
-                try await self.wifi.join(ssid: camera.ssid, password: camera.password)
+                try await self.wifi.join(ssid: camera.ssid, password: camera.password, attemptID: attemptID)
                 try Task.checkCancellation()
-                self.activeSSID = camera.ssid
+                guard self.activeAttemptID == attemptID else {
+                    await self.wifi.leave(ssid: camera.ssid, attemptID: attemptID)
+                    return
+                }
+
                 try await Task.sleep(for: .milliseconds(800))
                 try Task.checkCancellation()
-                await self.probeAndLoad(host: camera.host, port: camera.port, savedSSID: camera.ssid)
+                guard self.activeAttemptID == attemptID else { return }
+
+                self.phase = .probing
+                let client = Self.makeTransport(for: camera)
+                var probedInfo: CameraDeviceInfo?
+
+                for attempt in 0..<4 {
+                    try Task.checkCancellation()
+                    if let info = try? await client.probe(timeout: 3) {
+                        probedInfo = info
+                        break
+                    }
+                    if attempt < 3 {
+                        try await Task.sleep(for: .milliseconds(700))
+                    }
+                }
+
+                try Task.checkCancellation()
+                guard self.activeAttemptID == attemptID else {
+                    await client.close()
+                    return
+                }
+
+                guard let rawInfo = probedInfo else {
+                    await client.close()
+                    await self.wifi.leave(ssid: camera.ssid, attemptID: attemptID)
+                    self.phase = .idle
+                    self.banner = StatusBanner(
+                        kind: .failure,
+                        text: "Couldn't reach \(camera.name). Make sure Send to Smartphone is open."
+                    )
+                    return
+                }
+
+                self.store.markConnected(cameraID: camera.id, resolvedName: rawInfo.displayName)
+                let resolvedInfo = UPnPXMLParser.isGenericName(rawInfo.displayName)
+                    ? rawInfo.withDisplayName(camera.name)
+                    : rawInfo
+
+                await self.adoptSession(
+                    client: client,
+                    info: resolvedInfo,
+                    cameraScope: camera.id.uuidString,
+                    ssid: camera.ssid
+                )
             } catch is CancellationError {
-                self.state = .idle
+                if self.activeAttemptID == attemptID {
+                    self.phase = .idle
+                }
             } catch WiFiJoinError.userDenied {
-                self.state = .idle
+                if self.activeAttemptID == attemptID {
+                    self.phase = .idle
+                }
             } catch {
-                self.state = .error("Couldn't join \(camera.name). Make sure Send to Smartphone is open on your camera.")
+                if self.activeAttemptID == attemptID {
+                    await self.wifi.leave(ssid: camera.ssid, attemptID: attemptID)
+                    self.phase = .idle
+                    self.banner = StatusBanner(
+                        kind: .failure,
+                        text: "Couldn't join \(camera.name). Make sure Send to Smartphone is open."
+                    )
+                }
             }
         }
     }
 
     func cancelConnect() {
+        let oldAttempt = activeAttemptID
+        activeAttemptID = nil
         connectTask?.cancel()
         connectTask = nil
-        connectingCameraID = nil
-        if let ssid = activeSSID {
-            wifi.leave(ssid: ssid)
+        if let ssid = activeSSID, activeSession == nil {
             activeSSID = nil
+            Task { await wifi.leave(ssid: ssid, attemptID: oldAttempt) }
         }
-        state = .idle
+        phase = .idle
     }
 
-    private func probeAndLoad(host: String, port: Int, savedSSID: String?) async {
-        state = .probing
-        let client = SonySOAPClient(host: host, port: port)
-        self.transport = client
+    private func adoptSession(
+        client: any CameraTransport,
+        info: CameraDeviceInfo,
+        cameraScope: String,
+        ssid: String?
+    ) async {
+        await CameraImageLoader.shared.resetForNewSession()
 
-        var deviceInfo: CameraDeviceInfo?
+        let session = ConnectedSession(
+            id: UUID(),
+            info: info,
+            cameraScope: cameraScope,
+            mode: .browseAll,
+            isListing: true
+        )
+        activeTransport = client
+        activeSSID = ssid
+        activeSession = session
+        phase = .idle
+        banner = nil
 
-        for attempt in 0..<4 {
-            if Task.isCancelled {
-                state = .idle
-                return
-            }
-            if let info = try? await client.probe(timeout: 3) {
-                deviceInfo = info
-                break
-            }
-            if attempt < 3 {
-                try? await Task.sleep(for: .milliseconds(700))
-            }
-        }
-
-        guard !Task.isCancelled else {
-            state = .idle
-            return
-        }
-
-        guard let info = deviceInfo else {
-            if let ssid = savedSSID {
-                wifi.leave(ssid: ssid)
-                activeSSID = nil
-            }
-            state = .error("Couldn't reach the camera. Make sure Send to Smartphone is open.")
-            return
-        }
-
-        var resolvedInfo = info
-        if let savedSSID {
-            store.markConnected(ssid: savedSSID, friendlyName: info.friendlyName)
-            if SonyXMLParser.isGenericName(info.friendlyName),
-               let saved = store.savedCameras.first(where: { $0.ssid == savedSSID }) {
-                resolvedInfo = CameraDeviceInfo(
-                    friendlyName: saved.name,
-                    modelName: saved.name,
-                    host: info.host,
-                    port: info.port,
-                    contentDirectoryControlPath: info.contentDirectoryControlPath,
-                    pushListControlPath: info.pushListControlPath
-                )
-            }
-        }
-        connectedInfo = resolvedInfo
-
-        await refreshPhotos()
+        // Always monitor the session for its full lifetime.
+        startMonitoring(sessionID: session.id, client: client, info: info)
+        startListing(for: session.id, allowAutoSave: true)
     }
 
-    func refreshPhotos() async {
-        guard let client = transport, let info = connectedInfo else { return }
-        stopMonitoring()
-        photos = []
-        selectedIDs.removeAll()
-        isLoadingMore = true
-        state = .loadingPhotos
+    func refreshPhotos() {
+        guard let session = activeSession, !isTransferring else { return }
+        startListing(for: session.id, allowAutoSave: false)
+    }
 
-        do {
-            let (mode, listed) = try await client.listPhotos(info: info) { [weak self] batchMode, batch in
-                await self?.appendPhotoBatch(batch, info: info, mode: batchMode)
-            }
+    private func startListing(for sessionID: UUID, allowAutoSave: Bool) {
+        listingTask?.cancel()
 
-            isLoadingMore = false
-            photos = listed
-            state = .connected(info, mode)
+        guard let client = activeTransport,
+              var session = activeSession,
+              session.id == sessionID else { return }
 
-            if mode == .push && store.autoSavePushMode && !listed.isEmpty {
-                await downloadPhotos(listed, endSessionWhenDone: true)
-            } else {
-                startMonitoring(client: client, info: info)
-            }
-        } catch {
-            isLoadingMore = false
-            if isDisconnectError(error) {
-                handleUnexpectedDisconnect(reason: "Camera disconnected.")
-            } else {
-                state = .error("Couldn't load photos from camera.")
+        session.isListing = true
+        activeSession = session
+        listingSeenIDs.removeAll()
+        listingReceivedFirstBatch = false
+
+        listingTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let mode = try await client.streamPhotos(info: session.info) { [weak self] batchMode, batch in
+                    await self?.handleListingBatch(batch, mode: batchMode, sessionID: sessionID)
+                }
+
+                guard !Task.isCancelled, self.activeSession?.id == sessionID else { return }
+                if !self.listingReceivedFirstBatch {
+                    self.photos = []
+                    self.selectedIDs.removeAll()
+                }
+                self.activeSession?.mode = mode
+                self.activeSession?.isListing = false
+                self.rebuildSections()
+
+                if allowAutoSave && mode == .cameraSelected && self.store.autoSavePushMode && !self.photos.isEmpty {
+                    await self.downloadPhotos(self.photos, forceOverwrite: false, endSessionWhenDone: true)
+                }
+            } catch is CancellationError {
+                if self.activeSession?.id == sessionID {
+                    self.activeSession?.isListing = false
+                }
+            } catch {
+                guard self.activeSession?.id == sessionID else { return }
+                self.activeSession?.isListing = false
+                if self.isDisconnectError(error) {
+                    await self.teardownSession(
+                        banner: StatusBanner(kind: .info, text: "Camera disconnected."),
+                        notifyCamera: false
+                    )
+                } else {
+                    self.banner = StatusBanner(kind: .failure, text: "Couldn't load photos from camera.")
+                }
             }
         }
     }
 
-    private func appendPhotoBatch(_ batch: [CameraPhoto], info: CameraDeviceInfo, mode: TransferMode) {
-        photos.append(contentsOf: batch)
-        if case .loadingPhotos = state {
-            state = .connected(info, mode)
+    private func handleListingBatch(_ batch: [CameraPhoto], mode: TransferMode, sessionID: UUID) {
+        guard activeSession?.id == sessionID else { return }
+        if !listingReceivedFirstBatch {
+            listingReceivedFirstBatch = true
+            photos = []
+            selectedIDs.removeAll()
+            activeSession?.mode = mode
+        }
+        let unique = batch.filter { listingSeenIDs.insert($0.id).inserted }
+        if !unique.isEmpty {
+            photos.append(contentsOf: unique)
+            rebuildSections()
         }
     }
 
@@ -323,7 +441,8 @@ final class CameraSessionViewModel: ObservableObject {
     }
 
     func selectAllUnimported() {
-        let targets = photos.filter { !store.isImported($0) }
+        guard let scope = activeSession?.cameraScope else { return }
+        let targets = displayedPhotos.filter { !store.isImported($0, cameraScope: scope) }
         selectedIDs = Set(targets.map(\.id))
     }
 
@@ -333,39 +452,67 @@ final class CameraSessionViewModel: ObservableObject {
 
     func cancelTransfer() {
         cancelTransferRequested = true
+        transferTask?.cancel()
     }
 
-    func downloadSelected() async {
-        let targets = photos.filter { selectedIDs.contains($0.id) }
+    func downloadSelected() {
+        let targets = displayedPhotos.filter { selectedIDs.contains($0.id) }
         guard !targets.isEmpty else { return }
-        await downloadPhotos(targets, endSessionWhenDone: false)
+        startTransferTask(items: targets, forceOverwrite: false, endSessionWhenDone: false)
     }
 
-    func downloadAll() async {
-        guard !photos.isEmpty else { return }
-        await downloadPhotos(photos, endSessionWhenDone: false)
+    func downloadVisible() {
+        guard !displayedPhotos.isEmpty else { return }
+        startTransferTask(items: displayedPhotos, forceOverwrite: false, endSessionWhenDone: false)
     }
 
-    func downloadSingle(_ photo: CameraPhoto) async {
-        await downloadPhotos([photo], endSessionWhenDone: false)
+    func downloadSingle(_ photo: CameraPhoto, forceOverwrite: Bool = true) {
+        startTransferTask(items: [photo], forceOverwrite: forceOverwrite, endSessionWhenDone: false)
     }
 
-    func downloadPhotos(_ items: [CameraPhoto], endSessionWhenDone: Bool) async {
-        guard let client = transport, let info = connectedInfo else { return }
-        guard transferProgress == nil else { return }
+    private func startTransferTask(items: [CameraPhoto], forceOverwrite: Bool, endSessionWhenDone: Bool) {
+        guard !isTransferReserved, activeSession != nil else { return }
+        transferTask = Task { [weak self] in
+            await self?.downloadPhotos(items, forceOverwrite: forceOverwrite, endSessionWhenDone: endSessionWhenDone)
+        }
+    }
+
+    private enum SaveOutcome: Sendable {
+        case saved(CameraPhoto)
+        case failed
+    }
+
+    func downloadPhotos(_ items: [CameraPhoto], forceOverwrite: Bool, endSessionWhenDone: Bool) async {
+        guard !isTransferReserved,
+              let session = activeSession,
+              let client = activeTransport else { return }
+
+        // Synchronously reserve transfer before the first await so double-taps cannot race.
+        isTransferReserved = true
+        cancelTransferRequested = false
+        let sessionID = session.id
+
+        defer {
+            isTransferReserved = false
+            transferTask = nil
+            store.flushImportHistory()
+        }
 
         do {
             try await saver.requestAccess()
         } catch {
-            statusBanner = error.localizedDescription
+            banner = StatusBanner(kind: .failure, text: error.localizedDescription)
             return
         }
 
-        cancelTransferRequested = false
-        await CameraImageLoader.shared.setPaused(true)
-        await client.startTransfer(info: info)
+        guard activeSession?.id == sessionID else { return }
 
-        var progress = TransferProgress(
+        await CameraImageLoader.shared.setPaused(true)
+        defer { Task { await CameraImageLoader.shared.setPaused(false) } }
+
+        await client.beginTransfer(info: session.info)
+
+        var acc = TransferProgress(
             total: items.count,
             completed: 0,
             skipped: 0,
@@ -373,122 +520,179 @@ final class CameraSessionViewModel: ObservableObject {
             currentFilename: nil,
             currentFileProgress: 0
         )
-        transferProgress = progress
 
         let quality = store.preferredQuality
-        let skipExisting = store.skipAlreadySaved
-        var disconnectedMidTransfer = false
+        let skipExisting = store.skipAlreadySaved && !forceOverwrite
 
         var queue: [(photo: CameraPhoto, url: URL)] = []
         for photo in items {
-            if skipExisting && store.isImported(photo) {
-                progress.skipped += 1
+            if skipExisting && store.isImported(photo, cameraScope: session.cameraScope) {
+                acc.skipped += 1
             } else if let resource = photo.bestResource(for: quality) {
                 queue.append((photo, resource.url))
             } else {
-                progress.failed += 1
+                acc.failed += 1
             }
         }
-        transferProgress = progress
+        transferProgress = acc
 
-        var pendingSave: Task<Void, Never>?
+        func fold(_ outcome: SaveOutcome) {
+            switch outcome {
+            case .saved(let savedPhoto):
+                store.markImported(savedPhoto, cameraScope: session.cameraScope)
+                selectedIDs.remove(savedPhoto.id)
+                acc.completed += 1
+            case .failed:
+                acc.failed += 1
+            }
+            acc.currentFileProgress = 0
+            if activeSession?.id == sessionID {
+                transferProgress = acc
+            }
+        }
+
+        var pendingSave: Task<SaveOutcome, Never>?
+        var disconnectedMidTransfer = false
 
         for entry in queue {
-            if cancelTransferRequested { break }
+            if cancelTransferRequested || Task.isCancelled || activeSession?.id != sessionID {
+                break
+            }
 
-            progress.currentFilename = entry.photo.title
-            progress.currentFileProgress = 0.25
-            transferProgress = progress
+            acc.currentFilename = entry.photo.title
+            acc.currentFileProgress = 0.25
+            transferProgress = acc
 
             do {
                 let data = try await client.downloadData(from: entry.url)
-                progress.currentFileProgress = 0.85
-                transferProgress = progress
 
-                await pendingSave?.value
+                if let previous = pendingSave {
+                    let outcome = await previous.value
+                    pendingSave = nil
+                    fold(outcome)
+                }
+
+                if cancelTransferRequested || Task.isCancelled || activeSession?.id != sessionID {
+                    break
+                }
+
+                acc.currentFileProgress = 0.85
+                transferProgress = acc
 
                 let photoToSave = entry.photo
                 let saver = self.saver
                 pendingSave = Task {
                     do {
                         try await saver.saveJPEG(data, filename: photoToSave.title)
-                        await MainActor.run {
-                            self.store.markImported(photoToSave)
-                            self.selectedIDs.remove(photoToSave.id)
-                            self.transferProgress?.completed += 1
-                            self.transferProgress?.currentFileProgress = 0
-                        }
+                        return .saved(photoToSave)
                     } catch {
-                        await MainActor.run {
-                            self.transferProgress?.failed += 1
-                            self.transferProgress?.currentFileProgress = 0
-                        }
+                        return .failed
                     }
                 }
+            } catch is CancellationError {
+                break
             } catch {
                 if isDisconnectError(error) {
-                    disconnectedMidTransfer = true
-                    break
+                    let alive = await client.isAlive(info: session.info)
+                    if !alive {
+                        disconnectedMidTransfer = true
+                        break
+                    }
                 }
-                progress.failed += 1
-                progress.currentFileProgress = 0
-                transferProgress = progress
+                acc.failed += 1
+                acc.currentFileProgress = 0
+                if activeSession?.id == sessionID {
+                    transferProgress = acc
+                }
             }
         }
 
-        await pendingSave?.value
-        let finalProgress = transferProgress ?? progress
+        if let lastSave = pendingSave {
+            let outcome = await lastSave.value
+            fold(outcome)
+        }
+
+        store.flushImportHistory()
+        rebuildSections()
+
+        guard activeSession?.id == sessionID else {
+            transferProgress = nil
+            return
+        }
+
         transferProgress = nil
-        await CameraImageLoader.shared.setPaused(false)
 
         if disconnectedMidTransfer {
-            let msg = finalProgress.completed > 0
-                ? "Saved \(finalProgress.completed) of \(finalProgress.total) before camera disconnected."
+            let msg = acc.completed > 0
+                ? "Saved \(acc.completed) of \(acc.total) before camera disconnected."
                 : "Camera disconnected during transfer."
-            handleUnexpectedDisconnect(reason: msg)
+            await teardownSession(
+                banner: StatusBanner(kind: acc.completed > 0 ? .warning : .info, text: msg),
+                notifyCamera: false
+            )
             return
         }
 
         var summaryParts = [
-            finalProgress.completed > 0 ? "Saved \(finalProgress.completed)" : nil,
-            finalProgress.skipped > 0 ? "\(finalProgress.skipped) already saved" : nil,
-            finalProgress.failed > 0 ? "\(finalProgress.failed) failed" : nil
+            acc.completed > 0 ? "Saved \(acc.completed)" : nil,
+            acc.skipped > 0 ? "\(acc.skipped) already saved" : nil,
+            acc.failed > 0 ? "\(acc.failed) failed" : nil
         ].compactMap { $0 }
 
         if cancelTransferRequested {
             summaryParts.append("cancelled")
         }
-        let summary = summaryParts.isEmpty ? "Done." : summaryParts.joined(separator: " · ")
 
-        if endSessionWhenDone && !cancelTransferRequested {
-            await client.endTransfer(info: info)
-            teardownSession(banner: summary)
+        let kind: StatusBanner.Kind
+        if acc.failed > 0 && acc.completed == 0 {
+            kind = .failure
+        } else if acc.failed > 0 || cancelTransferRequested {
+            kind = .warning
         } else {
-            statusBanner = summary
+            kind = .success
+        }
+
+        let summary = StatusBanner(
+            kind: kind,
+            text: summaryParts.isEmpty ? "Done." : summaryParts.joined(separator: " · ")
+        )
+
+        // Only auto-end the Push session if we didn't cancel and didn't fail every item.
+        if endSessionWhenDone && !cancelTransferRequested && (acc.failed == 0 || acc.completed > 0) {
+            await teardownSession(banner: summary, notifyCamera: true)
+        } else {
+            banner = summary
         }
     }
 
-    func disconnect() async {
-        let client = transport
-        let info = connectedInfo
-        teardownSession(banner: nil)
-        if let client, let info {
-            await client.endTransfer(info: info)
+    func disconnect() {
+        Task {
+            await teardownSession(banner: nil, notifyCamera: true)
         }
     }
 
-    // MARK: - Connection Monitoring & Teardown
+    // MARK: - Monitoring & Teardown
 
-    private func startMonitoring(client: any CameraTransport, info: CameraDeviceInfo) {
+    private func startMonitoring(sessionID: UUID, client: any CameraTransport, info: CameraDeviceInfo) {
         stopMonitoring()
 
         let monitor = NWPathMonitor(requiredInterfaceType: .wifi)
+        pathMonitorSawInitial = false
         monitor.pathUpdateHandler = { [weak self] path in
-            if path.status != .satisfied {
-                Task { @MainActor [weak self] in
-                    guard let self, case .connected = self.state else { return }
-                    self.handleUnexpectedDisconnect(reason: "Camera disconnected.")
+            let isSatisfied = path.status == .satisfied
+            Task { @MainActor [weak self] in
+                guard let self, self.activeSession?.id == sessionID else { return }
+                if !self.pathMonitorSawInitial {
+                    self.pathMonitorSawInitial = true
+                    return
                 }
+                guard !isSatisfied else { return }
+                let alive = await client.isAlive(info: info)
+                guard self.activeSession?.id == sessionID, !alive else { return }
+                await self.teardownSession(
+                    banner: StatusBanner(kind: .info, text: "Camera disconnected."),
+                    notifyCamera: false
+                )
             }
         }
         monitor.start(queue: DispatchQueue(label: "sh.dunkirk.shutterpp.wifi-monitor"))
@@ -498,21 +702,25 @@ final class CameraSessionViewModel: ObservableObject {
             var consecutiveMisses = 0
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(3))
-                guard !Task.isCancelled, let self else { break }
-                guard case .connected = self.state else { break }
+                guard !Task.isCancelled, let self, self.activeSession?.id == sessionID else { break }
 
-                if self.transferProgress != nil {
+                if self.isTransferring || self.activeSession?.isListing == true {
                     consecutiveMisses = 0
                     continue
                 }
 
-                let alive = await client.isReachable(info: info)
+                let alive = await client.isAlive(info: info)
+                guard !Task.isCancelled, self.activeSession?.id == sessionID else { break }
+
                 if alive {
                     consecutiveMisses = 0
                 } else {
                     consecutiveMisses += 1
                     if consecutiveMisses >= 2 {
-                        self.handleUnexpectedDisconnect(reason: "Camera disconnected.")
+                        await self.teardownSession(
+                            banner: StatusBanner(kind: .info, text: "Camera disconnected."),
+                            notifyCamera: false
+                        )
                         break
                     }
                 }
@@ -527,25 +735,51 @@ final class CameraSessionViewModel: ObservableObject {
         pathMonitor = nil
     }
 
-    private func handleUnexpectedDisconnect(reason: String) {
-        teardownSession(banner: reason)
-    }
-
-    private func teardownSession(banner: String?) {
+    private func teardownSession(banner newBanner: StatusBanner?, notifyCamera: Bool) async {
         stopMonitoring()
-        if let ssid = activeSSID {
-            wifi.leave(ssid: ssid)
-            activeSSID = nil
-        }
-        CameraImageLoader.shared.clearCache()
-        connectedInfo = nil
-        transport = nil
+        listingTask?.cancel()
+        listingTask = nil
+        cancelTransferRequested = true
+        transferTask?.cancel()
+        transferTask = nil
+
+        let client = activeTransport
+        let info = activeSession?.info
+        let ssid = activeSSID
+
+        // Clear UI state immediately so user isn't stuck waiting on a dead socket.
+        activeSession = nil
+        activeTransport = nil
+        activeSSID = nil
         photos = []
-        isLoadingMore = false
+        displayedSections = []
+        displayedPhotos = []
+        newPhotoCount = 0
         selectedIDs = []
         transferProgress = nil
-        statusBanner = banner
-        state = .idle
+        isTransferReserved = false
+        phase = .idle
+        banner = newBanner
+
+        await CameraImageLoader.shared.resetForNewSession()
+
+        // Send X_TransferEnd *before* releasing Wi-Fi so the camera actually receives it.
+        if notifyCamera, let client, let info {
+            await client.finishTransfer(info: info, success: true)
+        }
+        if let client {
+            await client.close()
+        }
+        if let ssid {
+            await wifi.leave(ssid: ssid)
+        }
+    }
+
+    private static func makeTransport(for camera: SavedCamera) -> any CameraTransport {
+        switch camera.vendor {
+        case .sony, .lumix:
+            return SonySOAPClient(host: camera.host, port: camera.port)
+        }
     }
 
     private func isDisconnectError(_ error: Error) -> Bool {
@@ -562,7 +796,7 @@ final class CameraSessionViewModel: ObservableObject {
                 return false
             }
         }
-        if case SonyCameraError.unreachable = error {
+        if case CameraTransportError.unreachable = error {
             return true
         }
         return false

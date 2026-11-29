@@ -120,4 +120,50 @@ final class ShutterPlusPlusTests: XCTestCase {
         XCTAssertEqual(PhotoLibrarySaver.normalizedFilename("P100001.RW2", defaultExtension: "JPG"), "P100001.RW2")
         XCTAssertEqual(PhotoLibrarySaver.normalizedFilename("DSC001", defaultExtension: "JPG"), "DSC001.JPG")
     }
+
+    func testLumixAccessReplyParsing() {
+        let ok = LumixClient.parseAccessReply("ok,DC-S5M2-1234,remote,0")
+        XCTAssertEqual(ok.status, .ok)
+        XCTAssertEqual(ok.modelName, "DC-S5M2-1234")
+
+        let waiting = LumixClient.parseAccessReply("ok_under_research,GX80-ABCD,remote")
+        XCTAssertEqual(waiting.status, .waitingApproval)
+        XCTAssertEqual(waiting.modelName, "GX80-ABCD")
+
+        let busy = LumixClient.parseAccessReply("err_already_connected")
+        XCTAssertEqual(busy.status, .alreadyConnected)
+    }
+
+    func testParseLumixDIDLLiteWithRAWAndJPEG() throws {
+        let inner = """
+        &lt;DIDL-Lite xmlns=&quot;urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/&quot; xmlns:dc=&quot;http://purl.org/dc/elements/1.1/&quot;&gt;
+          &lt;item id=&quot;1050634&quot;&gt;
+            &lt;dc:title&gt;P1050634&lt;/dc:title&gt;
+            &lt;res protocolInfo=&quot;http-get:*:image/jpeg:PANASONIC.COM_PN=CAM_TN&quot;&gt;http://192.168.54.1:50001/DT1050634.JPG&lt;/res&gt;
+            &lt;res protocolInfo=&quot;http-get:*:image/jpeg:PANASONIC.COM_PN=CAM_LRGTN&quot;&gt;http://192.168.54.1:50001/DL1050634.JPG&lt;/res&gt;
+            &lt;res size=&quot;5428736&quot; protocolInfo=&quot;http-get:*:image/jpeg:PANASONIC.COM_PN=CAM_RAW_JPG&quot;&gt;http://192.168.54.1:50001/DO1050634.JPG&lt;/res&gt;
+            &lt;res size=&quot;19486208&quot; protocolInfo=&quot;http-get:*:application/octet-stream:PANASONIC.COM_PN=CAM_RAW&quot;&gt;http://192.168.54.1:50001/DO1050634.RW2&lt;/res&gt;
+          &lt;/item&gt;
+        &lt;/DIDL-Lite&gt;
+        """
+        let soap = """
+        <?xml version="1.0"?>
+        <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
+          <s:Body>
+            <u:BrowseResponse xmlns:u="urn:schemas-upnp-org:service:ContentDirectory:1">
+              <Result>\(inner)</Result>
+              <NumberReturned>1</NumberReturned>
+              <TotalMatches>1</TotalMatches>
+            </u:BrowseResponse>
+          </s:Body>
+        </s:Envelope>
+        """
+
+        let page = try UPnPXMLParser.parseBrowseResponse(data: Data(soap.utf8), mode: .browseAll, folderName: nil)
+        let photo = try XCTUnwrap(page.items.first)
+        XCTAssertEqual(photo.thumbnailURL?.lastPathComponent, "DT1050634.JPG")
+        XCTAssertEqual(photo.previewURL?.lastPathComponent, "DL1050634.JPG")
+        XCTAssertEqual(photo.bestResource(for: .original)?.url.lastPathComponent, "DO1050634.JPG")
+        XCTAssertEqual(photo.rawResource?.url.lastPathComponent, "DO1050634.RW2")
+    }
 }

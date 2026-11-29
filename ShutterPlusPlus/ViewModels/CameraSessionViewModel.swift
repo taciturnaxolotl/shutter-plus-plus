@@ -155,11 +155,37 @@ final class CameraSessionViewModel: ObservableObject {
                 }
             }
 
-            let client = SonySOAPClient()
-            guard let info = try? await client.probe(timeout: 1.2) else {
-                await client.close()
-                return
+            // Probe Sony and Lumix default endpoints concurrently; take the first camera that responds.
+            let discovered: (any CameraTransport, CameraDeviceInfo)? = await withTaskGroup(
+                of: (any CameraTransport, CameraDeviceInfo)?.self
+            ) { group in
+                group.addTask {
+                    let sony = SonySOAPClient()
+                    if let info = try? await sony.probe(timeout: 1.2) {
+                        return (sony, info)
+                    }
+                    await sony.close()
+                    return nil
+                }
+                group.addTask {
+                    let lumix = LumixClient()
+                    if let info = try? await lumix.probe(timeout: 1.2) {
+                        return (lumix, info)
+                    }
+                    await lumix.close()
+                    return nil
+                }
+
+                for await candidate in group {
+                    if let candidate {
+                        group.cancelAll()
+                        return candidate
+                    }
+                }
+                return nil
             }
+
+            guard let (client, info) = discovered else { return }
             guard !Task.isCancelled, self.activeAttemptID == attemptID, self.activeSession == nil else {
                 await client.close()
                 return
@@ -777,8 +803,10 @@ final class CameraSessionViewModel: ObservableObject {
 
     private static func makeTransport(for camera: SavedCamera) -> any CameraTransport {
         switch camera.vendor {
-        case .sony, .lumix:
+        case .sony:
             return SonySOAPClient(host: camera.host, port: camera.port)
+        case .lumix:
+            return LumixClient(host: camera.host, controlPort: camera.port)
         }
     }
 

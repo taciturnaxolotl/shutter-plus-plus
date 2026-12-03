@@ -166,4 +166,20 @@ final class ShutterPlusPlusTests: XCTestCase {
         XCTAssertEqual(photo.bestResource(for: .original)?.url.lastPathComponent, "DO1050634.JPG")
         XCTAssertEqual(photo.rawResource?.url.lastPathComponent, "DO1050634.RW2")
     }
+
+    func testThroughputMeterUsesRollingWindow() {
+        var meter = ThroughputMeter()
+        let t0 = Date(timeIntervalSince1970: 0)
+        meter.add(0, at: t0)
+        XCTAssertNil(meter.bytesPerSecond)
+
+        meter.add(1_000_000, at: t0.addingTimeInterval(1))
+        meter.add(1_000_000, at: t0.addingTimeInterval(2))
+        XCTAssertEqual(meter.bytesPerSecond ?? 0, 1_000_000, accuracy: 1)
+
+        // Old fast samples age out, so the rate follows the current link speed.
+        meter.add(250_000, at: t0.addingTimeInterval(6))
+        meter.add(250_000, at: t0.addingTimeInterval(7))
+        XCTAssertEqual(meter.bytesPerSecond ?? 0, 250_000, accuracy: 1)
+    }
 }

@@ -58,7 +58,12 @@ final class CameraSessionViewModel: ObservableObject {
     private var listingReceivedFirstBatch = false
     private var isTransferReserved = false
     private var cancelTransferRequested = false
+    private var inFlightFractions: [String: Double] = [:]
+    private var inFlightBytes: [String: Int64] = [:]
+    private var transferMeter = ThroughputMeter()
     private var cancellables: Set<AnyCancellable> = []
+
+    private static let maxConcurrentDownloads = 2
 
     var isBusyConnecting: Bool {
         phase != .idle
@@ -503,9 +508,17 @@ final class CameraSessionViewModel: ObservableObject {
         }
     }
 
-    private enum SaveOutcome: Sendable {
-        case saved(CameraPhoto)
-        case failed
+    /// Byte-level progress from an in-flight download; late callbacks for finished files are ignored.
+    private func reportFileProgress(sessionID: UUID, photoID: String, received: Int64, fraction: Double) {
+        guard activeSession?.id == sessionID,
+              var progress = transferProgress,
+              let previousBytes = inFlightBytes[photoID] else { return }
+        inFlightBytes[photoID] = received
+        inFlightFractions[photoID] = fraction
+        transferMeter.add(max(0, received - previousBytes))
+        progress.inFlightProgress = inFlightFractions.values.reduce(0, +)
+        progress.bytesPerSecond = transferMeter.bytesPerSecond
+        transferProgress = progress
     }
 
     func downloadPhotos(_ items: [CameraPhoto], forceOverwrite: Bool, endSessionWhenDone: Bool) async {
@@ -544,100 +557,137 @@ final class CameraSessionViewModel: ObservableObject {
             skipped: 0,
             failed: 0,
             currentFilename: nil,
-            currentFileProgress: 0
+            inFlightProgress: 0,
+            bytesPerSecond: nil
         )
 
         let quality = store.preferredQuality
         let skipExisting = store.skipAlreadySaved && !forceOverwrite
 
-        var queue: [(photo: CameraPhoto, url: URL)] = []
+        var work: [(photo: CameraPhoto, url: URL)] = []
         for photo in items {
             if skipExisting && store.isImported(photo, cameraScope: session.cameraScope) {
                 acc.skipped += 1
             } else if let resource = photo.bestResource(for: quality) {
-                queue.append((photo, resource.url))
+                work.append((photo, resource.url))
             } else {
                 acc.failed += 1
             }
         }
+
+        inFlightFractions = [:]
+        inFlightBytes = [:]
+        transferMeter = ThroughputMeter()
         transferProgress = acc
 
-        func fold(_ outcome: SaveOutcome) {
-            switch outcome {
-            case .saved(let savedPhoto):
-                store.markImported(savedPhoto, cameraScope: session.cameraScope)
-                selectedIDs.remove(savedPhoto.id)
-                acc.completed += 1
-            case .failed:
-                acc.failed += 1
-            }
-            acc.currentFileProgress = 0
+        func publish() {
+            acc.inFlightProgress = inFlightFractions.values.reduce(0, +)
+            acc.bytesPerSecond = transferMeter.bytesPerSecond
             if activeSession?.id == sessionID {
                 transferProgress = acc
             }
         }
 
-        var pendingSave: Task<SaveOutcome, Never>?
+        // Start with parallel downloads; if the camera chokes on a second connection, retry and go serial.
+        var concurrency = Self.maxConcurrentDownloads
+        var retried: Set<String> = []
         var disconnectedMidTransfer = false
+        var transferredBytes = 0
+        let startedAt = Date()
+        let saver = self.saver
 
-        for entry in queue {
-            if cancelTransferRequested || Task.isCancelled || activeSession?.id != sessionID {
-                break
-            }
+        await withTaskGroup(of: (photo: CameraPhoto, url: URL, result: Result<Int, Error>).self) { group in
+            var next = 0
+            var running = 0
 
-            acc.currentFilename = entry.photo.title
-            acc.currentFileProgress = 0.25
-            transferProgress = acc
+            while true {
+                while running < concurrency, next < work.count,
+                      !cancelTransferRequested, !Task.isCancelled,
+                      !disconnectedMidTransfer, activeSession?.id == sessionID {
+                    let entry = work[next]
+                    next += 1
+                    running += 1
+                    inFlightFractions[entry.photo.id] = 0
+                    inFlightBytes[entry.photo.id] = 0
+                    acc.currentFilename = entry.photo.title
+                    publish()
 
-            do {
-                let data = try await client.downloadData(from: entry.url)
-
-                if let previous = pendingSave {
-                    let outcome = await previous.value
-                    pendingSave = nil
-                    fold(outcome)
-                }
-
-                if cancelTransferRequested || Task.isCancelled || activeSession?.id != sessionID {
-                    break
-                }
-
-                acc.currentFileProgress = 0.85
-                transferProgress = acc
-
-                let photoToSave = entry.photo
-                let saver = self.saver
-                pendingSave = Task {
-                    do {
-                        try await saver.saveJPEG(data, filename: photoToSave.title)
-                        return .saved(photoToSave)
-                    } catch {
-                        return .failed
+                    group.addTask { [weak self] in
+                        do {
+                            let data = try await client.downloadData(from: entry.url) { progress in
+                                Task { @MainActor in
+                                    self?.reportFileProgress(
+                                        sessionID: sessionID,
+                                        photoID: entry.photo.id,
+                                        received: progress.received,
+                                        fraction: (progress.fraction ?? 0) * 0.9
+                                    )
+                                }
+                            }
+                            try await saver.saveJPEG(data, filename: entry.photo.title)
+                            return (entry.photo, entry.url, .success(data.count))
+                        } catch {
+                            return (entry.photo, entry.url, .failure(error))
+                        }
                     }
                 }
-            } catch is CancellationError {
-                break
-            } catch {
-                if isDisconnectError(error) {
-                    let alive = await client.isAlive(info: session.info)
-                    if !alive {
-                        disconnectedMidTransfer = true
+
+                if running == 0 { break }
+                guard let finished = await group.next() else { break }
+                running -= 1
+                inFlightFractions.removeValue(forKey: finished.photo.id)
+                inFlightBytes.removeValue(forKey: finished.photo.id)
+
+                switch finished.result {
+                case .success(let byteCount):
+                    store.markImported(finished.photo, cameraScope: session.cameraScope)
+                    selectedIDs.remove(finished.photo.id)
+                    acc.completed += 1
+                    transferredBytes += byteCount
+                case .failure(let error):
+                    if error is CancellationError || (error as? URLError)?.code == .cancelled {
                         break
                     }
+                    if error is PhotoSaveError {
+                        acc.failed += 1
+                        break
+                    }
+                    if isDisconnectError(error), !(await client.isAlive(info: session.info)) {
+                        disconnectedMidTransfer = true
+                        group.cancelAll()
+                        break
+                    }
+                    if concurrency > 1, !retried.contains(finished.photo.id) {
+                        TransferLog.logger.notice(
+                            "\(finished.photo.title, privacy: .public) failed with parallel downloads (\(error.localizedDescription, privacy: .public)); retrying serially"
+                        )
+                        concurrency = 1
+                        retried.insert(finished.photo.id)
+                        work.append((finished.photo, finished.url))
+                        break
+                    }
+                    acc.failed += 1
                 }
-                acc.failed += 1
-                acc.currentFileProgress = 0
-                if activeSession?.id == sessionID {
-                    transferProgress = acc
-                }
+                publish()
             }
         }
 
-        if let lastSave = pendingSave {
-            let outcome = await lastSave.value
-            fold(outcome)
+        let elapsed = Date().timeIntervalSince(startedAt)
+        if transferredBytes > 0 {
+            let megabytes = Double(transferredBytes) / 1_000_000
+            TransferLog.logger.info(
+                """
+                transfer done: \(acc.completed, privacy: .public) files, \
+                \(String(format: "%.1f", megabytes), privacy: .public) MB in \
+                \(String(format: "%.1f", elapsed), privacy: .public) s, \
+                \(String(format: "%.2f", megabytes / max(elapsed, 0.001)), privacy: .public) MB/s, \
+                concurrency \(concurrency, privacy: .public)
+                """
+            )
         }
 
+        inFlightFractions = [:]
+        inFlightBytes = [:]
         store.flushImportHistory()
         rebuildSections()
 

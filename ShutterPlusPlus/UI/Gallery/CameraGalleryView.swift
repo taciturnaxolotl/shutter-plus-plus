@@ -273,6 +273,12 @@ private struct TransferProgressBanner: View {
                 Text(progress.currentFilename ?? "Saving…")
                     .font(.caption.monospaced().weight(.medium))
                 Spacer()
+                if let rate = progress.bytesPerSecond {
+                    Text("\(rate / 1_000_000, specifier: "%.1f") MB/s")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .contentTransition(.numericText())
+                }
                 Text("\(progress.finishedCount) of \(progress.total)")
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)

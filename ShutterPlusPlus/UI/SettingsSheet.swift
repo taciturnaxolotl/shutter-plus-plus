@@ -8,7 +8,7 @@ struct SettingsSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("Transfer") {
+                Section {
                     Picker("JPEG Size", selection: $store.preferredQuality) {
                         ForEach(DownloadQuality.allCases) { quality in
                             Text(quality.rawValue).tag(quality)
@@ -16,6 +16,10 @@ struct SettingsSheet: View {
                     }
                     Toggle("Auto-save camera-selected photos", isOn: $store.autoSavePushMode)
                     Toggle("Skip already imported photos", isOn: $store.skipAlreadySaved)
+                } header: {
+                    Text("Transfer")
+                } footer: {
+                    Text("Camera Wi-Fi is slow. 2M / Large files are much smaller than originals and transfer far faster.")
                 }
 
                 Section("History") {

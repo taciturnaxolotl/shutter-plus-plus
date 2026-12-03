@@ -129,15 +129,8 @@ actor LumixClient: CameraTransport {
         return .browseAll
     }
 
-    func downloadData(from url: URL) async throws -> Data {
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 45
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-            throw CameraTransportError.httpError(code, url.lastPathComponent)
-        }
-        return data
+    func downloadData(from url: URL, onProgress: DownloadProgressHandler?) async throws -> Data {
+        try await session.cameraDownload(from: url, timeout: 45, onProgress: onProgress)
     }
 
     // MARK: - Protocol Helpers

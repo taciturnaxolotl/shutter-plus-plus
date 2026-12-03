@@ -251,7 +251,9 @@ struct TransferProgress: Equatable, Sendable {
     var skipped: Int
     var failed: Int
     var currentFilename: String?
-    var currentFileProgress: Double
+    /// Summed fractional progress of files still downloading or saving (0...concurrency).
+    var inFlightProgress: Double
+    var bytesPerSecond: Double?
 
     var finishedCount: Int {
         completed + skipped + failed
@@ -259,7 +261,26 @@ struct TransferProgress: Equatable, Sendable {
 
     var overallFraction: Double {
         guard total > 0 else { return 0 }
-        return min(1.0, (Double(finishedCount) + currentFileProgress) / Double(total))
+        return min(1.0, (Double(finishedCount) + inFlightProgress) / Double(total))
+    }
+}
+
+/// Rolling transfer rate over the last few seconds, so the readout tracks the link rather than the whole session.
+struct ThroughputMeter {
+    private static let window: TimeInterval = 3
+    private var samples: [(at: Date, bytes: Int64)] = []
+
+    mutating func add(_ bytes: Int64, at now: Date = Date()) {
+        samples.append((now, bytes))
+        samples.removeAll { now.timeIntervalSince($0.at) > Self.window }
+    }
+
+    var bytesPerSecond: Double? {
+        guard let first = samples.first, let last = samples.last else { return nil }
+        let span = last.at.timeIntervalSince(first.at)
+        guard span >= 0.5 else { return nil }
+        let bytes = samples.dropFirst().reduce(Int64(0)) { $0 + $1.bytes }
+        return Double(bytes) / span
     }
 }
 

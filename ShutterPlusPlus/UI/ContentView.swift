@@ -92,7 +92,15 @@ struct ContentView: View {
                     Task { await vm.handleSceneActive() }
                 }
             }
+            .onChange(of: keepScreenAwake, initial: true) { _, awake in
+                UIApplication.shared.isIdleTimerDisabled = awake
+            }
         }
+    }
+
+    // Auto-lock drops the camera Wi-Fi link, so stay awake while it's in use.
+    private var keepScreenAwake: Bool {
+        vm.activeSession != nil || vm.isBusyConnecting
     }
 
     @ViewBuilder

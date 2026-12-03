@@ -22,7 +22,7 @@ struct PhotoTile: View, Equatable {
 
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
-            CameraImageView(url: photo.thumbnailURL, bucket: bucket) { uiImage in
+            CameraImageView(url: photo.thumbnailURL, diskKey: photo.itemDedupeKey, bucket: bucket) { uiImage in
                 Image(uiImage: uiImage)
                     .resizable()
                     .scaledToFill()

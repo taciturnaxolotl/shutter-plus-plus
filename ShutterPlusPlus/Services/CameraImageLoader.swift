@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import ImageIO
 import SwiftUI
@@ -32,26 +33,37 @@ final class CameraImageLoader: @unchecked Sendable {
         return URLSession(configuration: config)
     }()
 
-    private let gate = ConcurrencyGate(limit: 3)
+    private let gate = ConcurrencyGate(limit: 3, throttledLimit: 1)
     private let registry = ImageTaskRegistry()
+    private let disk = ThumbnailDiskCache()
 
     func cachedImage(for url: URL, bucket: ImageSizeBucket) -> UIImage? {
         cache.object(forKey: cacheKey(url: url, bucket: bucket))
     }
 
-    func resetForNewSession() async {
+    /// `diskScope` namespaces persisted thumbnails per camera so file names can't collide across bodies.
+    func resetForNewSession(diskScope: String? = nil) async {
         await registry.resetGeneration()
         cache.removeAllObjects()
+        await disk.setScope(diskScope)
     }
 
-    func setPaused(_ paused: Bool) async {
-        await gate.setPaused(paused)
+    /// While a transfer runs, thumbnails still load but one at a time so full-size downloads keep the bandwidth.
+    func setThrottled(_ throttled: Bool) async {
+        await gate.setThrottled(throttled)
     }
 
-    func image(for url: URL, bucket: ImageSizeBucket) async -> UIImage? {
+    /// Pass `diskKey` (a stable per-photo identifier) to persist the fetched bytes across sessions.
+    func image(for url: URL, bucket: ImageSizeBucket, diskKey: String? = nil) async -> UIImage? {
         let keyString = cacheKeyString(url: url, bucket: bucket)
         if let hit = cache.object(forKey: keyString as NSString) {
             return hit
+        }
+
+        if let diskKey, let data = await disk.data(for: diskKey),
+           let decoded = Self.decodeImage(data: data, maxPixelSize: bucket.maxPixelSize) {
+            store(decoded, key: keyString)
+            return decoded
         }
 
         let gen = await registry.currentGeneration()
@@ -79,8 +91,10 @@ final class CameraImageLoader: @unchecked Sendable {
                         return nil
                     }
 
-                    let cost = Int(decoded.size.width * decoded.size.height * decoded.scale * decoded.scale * 4)
-                    self.cache.setObject(decoded, forKey: keyString as NSString, cost: cost)
+                    if let diskKey {
+                        await self.disk.store(data, for: diskKey)
+                    }
+                    self.store(decoded, key: keyString)
                     return decoded
                 } catch {
                     return nil
@@ -97,6 +111,11 @@ final class CameraImageLoader: @unchecked Sendable {
                 await registry.unsubscribe(key: requestKey, subscriberID: subscriberID)
             }
         }
+    }
+
+    private func store(_ image: UIImage, key: String) {
+        let cost = Int(image.size.width * image.size.height * image.scale * image.scale * 4)
+        cache.setObject(image, forKey: key as NSString, cost: cost)
     }
 
     private func cacheKey(url: URL, bucket: ImageSizeBucket) -> NSString {
@@ -121,6 +140,71 @@ final class CameraImageLoader: @unchecked Sendable {
         }
         guard let image = UIImage(data: data) else { return nil }
         return image.preparingForDisplay() ?? image
+    }
+}
+
+/// Raw thumbnail bytes in Caches, so reconnecting to a slow camera doesn't refetch every tile.
+private actor ThumbnailDiskCache {
+    private static let byteLimit = 200 * 1024 * 1024
+
+    private let directory: URL? = {
+        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let dir = caches.appendingPathComponent("CameraThumbnails", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }()
+
+    private var scope: String?
+    private var didPrune = false
+
+    func setScope(_ scope: String?) {
+        self.scope = scope
+        if scope != nil && !didPrune {
+            didPrune = true
+            prune()
+        }
+    }
+
+    func data(for key: String) -> Data? {
+        guard let file = fileURL(for: key) else { return nil }
+        return try? Data(contentsOf: file)
+    }
+
+    func store(_ data: Data, for key: String) {
+        guard let file = fileURL(for: key) else { return }
+        try? data.write(to: file, options: .atomic)
+    }
+
+    private func fileURL(for key: String) -> URL? {
+        guard let directory, let scope else { return nil }
+        let digest = SHA256.hash(data: Data("\(scope)::\(key)".utf8))
+        let name = digest.map { String(format: "%02x", $0) }.joined()
+        return directory.appendingPathComponent(name)
+    }
+
+    /// Drop the oldest files once the cache grows past its budget.
+    private func prune() {
+        guard let directory else { return }
+        let keys: [URLResourceKey] = [.fileSizeKey, .contentModificationDateKey]
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: keys
+        ) else { return }
+
+        var entries = files.compactMap { url -> (url: URL, size: Int, date: Date)? in
+            guard let values = try? url.resourceValues(forKeys: Set(keys)) else { return nil }
+            return (url, values.fileSize ?? 0, values.contentModificationDate ?? .distantPast)
+        }
+        var total = entries.reduce(0) { $0 + $1.size }
+        guard total > Self.byteLimit else { return }
+
+        entries.sort { $0.date < $1.date }
+        for entry in entries where total > Self.byteLimit {
+            try? FileManager.default.removeItem(at: entry.url)
+            total -= entry.size
+        }
     }
 }
 
@@ -201,20 +285,22 @@ private actor ConcurrencyGate {
         let continuation: CheckedContinuation<Bool, Never>
     }
 
-    private let limit: Int
+    private let normalLimit: Int
+    private let throttledLimit: Int
+    private var isThrottled = false
     private var active = 0
-    private var isPaused = false
     private var waiters: [Waiter] = []
 
-    init(limit: Int) {
-        self.limit = limit
+    private var limit: Int { isThrottled ? throttledLimit : normalLimit }
+
+    init(limit: Int, throttledLimit: Int) {
+        self.normalLimit = limit
+        self.throttledLimit = throttledLimit
     }
 
-    func setPaused(_ paused: Bool) {
-        isPaused = paused
-        if !paused {
-            drain()
-        }
+    func setThrottled(_ throttled: Bool) {
+        isThrottled = throttled
+        drain()
     }
 
     func withPermit<T: Sendable>(_ work: @Sendable () async -> T?) async -> T? {
@@ -225,7 +311,7 @@ private actor ConcurrencyGate {
 
     private func acquire() async -> Bool {
         if Task.isCancelled { return false }
-        if !isPaused && active < limit {
+        if active < limit {
             active += 1
             return true
         }
@@ -235,7 +321,7 @@ private actor ConcurrencyGate {
             await withCheckedContinuation { continuation in
                 if Task.isCancelled {
                     continuation.resume(returning: false)
-                } else if !isPaused && active < limit {
+                } else if active < limit {
                     active += 1
                     continuation.resume(returning: true)
                 } else {
@@ -259,7 +345,7 @@ private actor ConcurrencyGate {
     }
 
     private func drain() {
-        while !isPaused && active < limit && !waiters.isEmpty {
+        while active < limit && !waiters.isEmpty {
             active += 1
             let next = waiters.removeFirst()
             next.continuation.resume(returning: true)

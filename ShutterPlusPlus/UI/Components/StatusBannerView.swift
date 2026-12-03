@@ -46,6 +46,7 @@ struct StatusBannerView: View {
 struct CameraImageView<Content: View, Placeholder: View, Failure: View>: View {
     let url: URL?
     let placeholderURL: URL?
+    let diskKey: String?
     let bucket: ImageSizeBucket
     @ViewBuilder let content: (UIImage) -> Content
     @ViewBuilder let placeholder: () -> Placeholder
@@ -62,6 +63,7 @@ struct CameraImageView<Content: View, Placeholder: View, Failure: View>: View {
     init(
         url: URL?,
         placeholderURL: URL? = nil,
+        diskKey: String? = nil,
         bucket: ImageSizeBucket,
         @ViewBuilder content: @escaping (UIImage) -> Content,
         @ViewBuilder placeholder: @escaping () -> Placeholder,
@@ -69,6 +71,7 @@ struct CameraImageView<Content: View, Placeholder: View, Failure: View>: View {
     ) {
         self.url = url
         self.placeholderURL = placeholderURL
+        self.diskKey = diskKey
         self.bucket = bucket
         self.content = content
         self.placeholder = placeholder
@@ -116,7 +119,7 @@ struct CameraImageView<Content: View, Placeholder: View, Failure: View>: View {
             }
             failed = false
 
-            let loaded = await CameraImageLoader.shared.image(for: url, bucket: bucket)
+            let loaded = await CameraImageLoader.shared.image(for: url, bucket: bucket, diskKey: diskKey)
             guard !Task.isCancelled else { return }
             if let loaded {
                 uiImage = loaded

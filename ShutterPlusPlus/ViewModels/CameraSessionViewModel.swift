@@ -353,7 +353,7 @@ final class CameraSessionViewModel: ObservableObject {
         cameraScope: String,
         ssid: String?
     ) async {
-        await CameraImageLoader.shared.resetForNewSession()
+        await CameraImageLoader.shared.resetForNewSession(diskScope: cameraScope)
 
         let session = ConnectedSession(
             id: UUID(),
@@ -533,8 +533,8 @@ final class CameraSessionViewModel: ObservableObject {
 
         guard activeSession?.id == sessionID else { return }
 
-        await CameraImageLoader.shared.setPaused(true)
-        defer { Task { await CameraImageLoader.shared.setPaused(false) } }
+        await CameraImageLoader.shared.setThrottled(true)
+        defer { Task { await CameraImageLoader.shared.setThrottled(false) } }
 
         await client.beginTransfer(info: session.info)
 
